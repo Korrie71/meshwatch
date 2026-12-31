@@ -49,7 +49,7 @@ static const int CANNED_COUNT = sizeof(CANNED) / sizeof(CANNED[0]);
 // ------------------------------------------------------------------- state
 enum Screen : uint8_t { SCR_DETECT, SCR_MENU, SCR_MESH, SCR_THREAD, SCR_COMPOSE, SCR_TYPE, SCR_SETTINGS,
                         SCR_GROUP, SCR_PICK, SCR_FILTER, SCR_FIND, SCR_TRACK, SCR_BASELINE, SCR_RADAR,
-                        SCR_SUMMARY };
+                        SCR_SUMMARY, SCR_AUDIT, SCR_AUDIT1 };
 
 struct Input {
   bool a, b, aHold, bHold;          // events: click, or held long enough
@@ -385,6 +385,10 @@ static void icon(int id, float x, float y, uint16_t c, uint16_t bg) {   // 14x14
             g::line(x - 1.5f, y + 4, x + 1.5f, y + 4, 1.8f, c); break;
     case 6: for (int i = 0; i < 6; i++) { float an = i * 1.0472f; g::line(x, y, x + cosf(an) * 6, y + sinf(an) * 6, 2.4f, c); }
             g::disc(x, y, 4.4f, c); g::disc(x, y, 1.9f, bg); break;
+    case 7: g::line(x - 6, y - 5, x, y - 7, 1.8f, c); g::line(x + 6, y - 5, x, y - 7, 1.8f, c);
+            g::line(x - 6, y - 5, x - 5, y + 2, 1.8f, c); g::line(x + 6, y - 5, x + 5, y + 2, 1.8f, c);
+            g::line(x - 5, y + 2, x, y + 7, 1.8f, c); g::line(x + 5, y + 2, x, y + 7, 1.8f, c);
+            g::line(x - 2.5f, y, x - 0.5f, y + 2.5f, 1.8f, c); g::line(x - 0.5f, y + 2.5f, x + 3, y - 2, 1.8f, c); break;
   }
 }
 
@@ -593,7 +597,7 @@ static void drawDetect() {
 }
 
 // -------------------------------------------------------------------- menu
-enum { MN_MESSAGES, MN_RADAR, MN_FINDER, MN_SUMMARY, MN_BASELINE, MN_FILTER, MN_SETTINGS, MN_COUNT };
+enum { MN_MESSAGES, MN_RADAR, MN_FINDER, MN_SUMMARY, MN_BASELINE, MN_AUDIT, MN_FILTER, MN_SETTINGS, MN_COUNT };
 static int32_t rowKey(int i) { return i; }
 
 static void menuInfo(int i, char* out, size_t cap, uint16_t* c) {
@@ -627,6 +631,12 @@ static void menuInfo(int i, char* out, size_t cap, uint16_t* c) {
       if (n == CAT_COUNT) strlcpy(out, "looking for everything", cap);
       else snprintf(out, cap, "%d of %d on", n, (int)CAT_COUNT);
       break;
+    case MN_AUDIT: {
+      int m = net::apCount();
+      if (m) snprintf(out, cap, "%d networks seen", m);
+      else strlcpy(out, "Wi-Fi security of your network", cap);
+      break;
+    }
     case MN_SETTINGS: strlcpy(out, "radio, sound, display, lock", cap); break;
   }
 }
@@ -634,7 +644,7 @@ static void menuInfo(int i, char* out, size_t cap, uint16_t* c) {
 // One long string of beads, running round. The chosen one hangs lowest.
 static void drawMenu() {
   static const char* const NAME[] = {"Messages", "Radar", "Signal finder", "Sweep summary",
-                                     "Baseline watch", "Scan filters", "Settings"};
+                                     "Baseline watch", "Network audit", "Scan filters", "Settings"};
   header("Menu");
   hints = {"open", "next", nullptr, "back"};
   static float pos = 0;
@@ -1349,6 +1359,90 @@ static void drawSummary() {
   g::text(F_SMALL, 12, y, buf, tail ? C_BAD : C_DIM);
 }
 
+
+// --------------------------------------------------------------- net audit
+// A passive read of the Wi-Fi around you: how each access point is protected,
+// and whether it would fall to a deauth attack. Pick your own network to see
+// its full report. Nothing is transmitted.
+static uint16_t sevColor(int s) {
+  return s >= 4 ? C_BAD : s == 3 ? C_BAD : s == 2 ? C_AMBER : s == 1 ? C_DIM : C_BRAND;
+}
+static uint8_t auditSel[6];                           // bssid of the selected row, survives reorder
+static uint8_t auditOrder[MAX_APS];
+
+static int rankAps() {
+  int n = 0, rk[MAX_APS];
+  for (int i = 0; i < MAX_APS; i++) {
+    auditOrder[i] = i;
+    rk[i] = net::aps[i].used ? (net::aps[i].mine ? 100 : net::severity(net::aps[i]) * 10 + (net::aps[i].rssi + 100) / 10) : -1;
+    n += net::aps[i].used;
+  }
+  for (int i = 1; i < MAX_APS; i++) {
+    uint8_t v = auditOrder[i]; int j = i - 1;
+    while (j >= 0 && rk[auditOrder[j]] < rk[v]) { auditOrder[j + 1] = auditOrder[j]; j--; }
+    auditOrder[j + 1] = v;
+  }
+  return n;
+}
+static int32_t apKey(int i) { const uint8_t* b = net::aps[auditOrder[i]].bssid; return b[3] << 16 | b[4] << 8 | b[5]; }
+
+static void drawAudit() {
+  auditOn = true;
+  header("Network audit");
+  int n = rankAps();
+  hints = {n ? "details" : nullptr, n ? "next" : nullptr, nullptr, "back"};
+  syncSel(n, apKey);
+  drawList(n, HEAD_H, [](int i, Row& r) {
+    const net::Ap& a = net::aps[auditOrder[i]];
+    snprintf(r.left, sizeof(r.left), "%s%s", a.mine ? "* " : "", a.hidden ? "(hidden network)" : a.ssid);
+    r.dot = a.evilTwin ? C_BAD : sevColor(net::severity(a));
+    r.rssi = a.rssi;
+    strlcpy(r.right, a.evilTwin ? "evil twin" : net::SEC_NAME[a.sec], sizeof(r.right));
+    r.rightCol = net::severity(a) >= 3 ? C_BAD : net::severity(a) == 2 ? C_AMBER : C_DIM;
+  });
+  if (!n) {
+    spinner(120, 44, 7, C_BRAND);
+    g::textC(F_BOLD, 120, 64, "Listening for networks", C_TEXT);
+    g::textC(F_SMALL, 120, 84, "Nearby Wi-Fi and how it is secured", C_DIM);
+  }
+}
+
+static void drawAudit1() {
+  auditOn = true;
+  int idx = net::findAp(auditSel);
+  hints = {nullptr, nullptr, idx >= 0 && !net::aps[idx].mine ? "this is mine" : idx >= 0 ? "not mine" : nullptr, "back"};
+  if (idx < 0) { header("Network"); emptyState("Lost this network", "It stopped beaconing while you looked."); return; }
+  const net::Ap& a = net::aps[idx];
+  header(a.hidden ? "(hidden network)" : a.ssid);
+
+  int sv = net::severity(a);
+  char buf[64];
+  // grade disc on the left
+  g::disc(28, 42, 15, sevColor(sv));
+  g::disc(28, 42, 12, C_BG);
+  const char* grade = sv >= 4 ? "!" : sv == 3 ? "D" : sv == 2 ? "C" : sv == 1 ? "B" : "A";
+  g::textC(F_TITLE, 28, 31, grade, sevColor(sv));
+  net::secLine(a, buf, sizeof(buf));
+  label(F_BOLD, 50, 26, 182, buf, C_TEXT, C_BG);
+  snprintf(buf, sizeof(buf), "ch %u   %d dBm   %d device%s seen", a.channel, a.rssi, a.clientN, a.clientN == 1 ? "" : "s");
+  g::text(F_SMALL, 50, 45, buf, C_DIM);
+
+  // the deauth verdict, the thing the user came to find out
+  uint16_t dc = a.pmf == net::PMF_REQUIRED ? C_BRAND : a.sec <= net::SEC_WPA || a.pmf == net::PMF_NONE ? C_BAD : C_AMBER;
+  g::line(12, 64, 228, 64, 1, C_FAINT, 120);
+  g::text(F_SMALL, 12, 70, "Deauth attack", C_DIM);
+  g::text(F_BOLD, 12, 83, net::deauthVerdict(a), dc);
+
+  char w[5][40];
+  int nw = net::weaknesses(a, w, 5);
+  int y = 103;
+  for (int i = 0; i < nw && y < g::H - 4; i++) {
+    g::disc(16, y + 5, 2, sv >= 2 ? C_BAD : C_DIM);
+    label(F_SMALL, 24, y, 208, w[i], sv >= 3 ? C_TEXT : C_DIM, C_BG);
+    y += 14;
+  }
+}
+
 // ------------------------------------------------------------------ alerts
 // A full-screen sheet that drops in over whatever is showing. Its text is kept
 // here, so it can still slide away after the alert itself is over.
@@ -1481,6 +1575,8 @@ static void drawFrame(uint32_t now) {
     case SCR_BASELINE: drawBaseline(); break;
     case SCR_RADAR:    drawRadar(); break;
     case SCR_SUMMARY:  drawSummary(); break;
+    case SCR_AUDIT:    drawAudit(); break;
+    case SCR_AUDIT1:   drawAudit1(); break;
   }
   g::noclip();
   snap = false;
@@ -1543,7 +1639,7 @@ static void handleInput(const Input& in) {
     case SCR_MENU:
       if (b) nextSel(MN_COUNT, rowKey);
       if (a) {
-        static const Screen TO[MN_COUNT] = {SCR_MESH, SCR_RADAR, SCR_FIND, SCR_SUMMARY, SCR_BASELINE, SCR_FILTER, SCR_SETTINGS};
+        static const Screen TO[MN_COUNT] = {SCR_MESH, SCR_RADAR, SCR_FIND, SCR_SUMMARY, SCR_BASELINE, SCR_AUDIT, SCR_FILTER, SCR_SETTINGS};
         openScreen(TO[sel]);
       }
       break;
@@ -1645,5 +1741,23 @@ static void handleInput(const Input& in) {
       break;
 
     case SCR_RADAR: break;
+
+    case SCR_AUDIT: {
+      int n = rankAps();
+      syncSel(n, apKey);
+      if (b) nextSel(n, apKey);
+      if (a && n) { memcpy(auditSel, net::aps[auditOrder[sel]].bssid, 6); openScreen(SCR_AUDIT1); }
+      break;
+    }
+
+    case SCR_AUDIT1: {
+      int idx = net::findAp(auditSel);
+      if (in.aHold && idx >= 0) {
+        bool on = !net::aps[idx].mine;
+        net::setMine(net::aps[idx], on);
+        toast(on ? "Marked as your network" : "Unmarked");
+      }
+      break;
+    }
   }
 }

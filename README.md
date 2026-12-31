@@ -38,7 +38,7 @@ pio run -t upload
 ### Flash the prebuilt binary manually
 
 ```sh
-esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v3.1.0-8MB.bin
+esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v3.2.0-8MB.bin
 ```
 
 
@@ -134,7 +134,8 @@ The home screen gives a verdict first ("All clear", "2 threats", "Following
 you") and shows every device as a strand that leads to you, most important first.
 The bead on a strand slides closer as the signal gets stronger, and the strand of
 a threat trembles. The menu is a string of beads: Messages,
-Radar, Signal finder, Sweep summary, Baseline watch, Scan filters and Settings.
+Radar, Signal finder, Sweep summary, Baseline watch, Network audit, Scan filters
+and Settings.
 Categories switched off in Scan filters are not scanned for, and the choice is
 remembered across restarts.
 
@@ -158,6 +159,30 @@ Blue-team features:
 - **Team alerts**: an incoming mesh message starting with `[MW]` (what this
   firmware and the app send when forwarding) is shown as a red TEAM ALERT banner
   with the threat tone, not a quiet chat line.
+### Network audit
+
+A passive read of the Wi-Fi around you: pick **Network audit** in the menu and
+every nearby access point is listed with how it is secured. Select one -- your
+own network -- for the full report:
+
+- the security in use (Open, WEP, WPA, WPA2, WPA3, Enhanced Open), the cipher
+  (CCMP, TKIP, GCMP) and whether it is PSK or Enterprise;
+- whether **WPS** is on (and so brute-forceable);
+- how many devices are talking on it;
+- a plain verdict on **deauthentication attacks**: a network that *requires*
+  Protected Management Frames (802.11w) is safe from them, one that does not is
+  vulnerable. This is read from the beacon, so you learn it without sending a
+  single frame;
+- a short list of weaknesses, and an A-to-F grade.
+
+Hold A on your own network to mark it as yours; it then sorts to the top and an
+**evil twin** -- another radio advertising the same name -- is flagged.
+
+Like everything else here, the audit only listens. MeshWatch does not transmit
+deauth, beacon-spam or other attacks: those jam shared airwaves and hit every
+device in range, and the passive 802.11w check answers the same question without
+breaking the air for your neighbours.
+
 - **Geotagging**: when the radio reports a GPS/advert position (e.g. a Wio
   Tracker), every detection is stamped with latitude and longitude, and forwarded
   alerts carry coordinates. This also drives the GPS path of "Following you"

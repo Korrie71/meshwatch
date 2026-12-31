@@ -4,7 +4,8 @@
 //   a b A B      click A/B, hold A/B          wait MS     let time pass
 //   shot NAME    save NAME.ppm                rec 0|1     append frames to OUT at 60 fps
 //   dev CAT METHOD CONF RSSI DETAIL           alert N     raise the alert for device N
-//   radio STATE  0 none 1 search 2 connect 3 bad PIN 4 sync 5 ready
+//   radio STATE  0 none 1 search 2 connect 3 bad PIN 4 sky 5 ready
+//   ap SEC PMF WPS CLIENTS NAME   add an access point (SEC 0-6, PMF 0-2)
 //   msg TEXT     incoming message             follow N | convoy N | clear | hear
 #include "../src/ui.h"
 
@@ -126,7 +127,19 @@ int main(int argc, char** argv) {
     else if (!strcmp(cmd, "radio")) { int s = atoi(arg); mesh::has = s > 0; mesh::st = s ? (mesh::State)(s - 1) : mesh::SEARCHING; if (s == 5 && !mesh::nMsg) mesh::fill(); }
     else if (!strcmp(cmd, "msg")) { mesh::add(1, mesh::MS_IN, arg); mesh::convs[1].unread++; bannerConv = 1; bannerConvoy = 0; bannerTeam = !strncmp(arg, "[MW]", 4); if (!(screen == SCR_THREAD)) bannerUntil = simNow + BANNER_MS; }
     else if (!strcmp(cmd, "lock")) { lockOn = locked = true; lockPin = 111111; startTyping(TYPE_UNLOCK); }
-    else if (!strcmp(cmd, "clear")) { clearDevs(); nth = 0; }
+    else if (!strcmp(cmd, "ap")) {
+      net::ApSeen a = {}; int sec = 0, pmf = 0, wps = 0, cl = 0, off = 0;
+      sscanf(arg, "%d %d %d %d %n", &sec, &pmf, &wps, &cl, &off);
+      static uint8_t seq = 0; seq++;
+      uint8_t b[6] = {0x24, 0xa4, 0x3c, 0x55, 0x66, seq}; memcpy(a.bssid, b, 6);
+      strlcpy(a.ssid, arg + off, sizeof(a.ssid));
+      a.channel = 1 + seq % 11; a.rssi = -38 - seq * 3; a.sec = sec; a.pmf = pmf; a.wps = wps;
+      a.cipher = sec >= net::SEC_WPA2 ? net::CIP_CCMP : sec == net::SEC_WPA ? net::CIP_TKIP : net::CIP_NONE;
+      net::apSubmit(a);
+      for (int i = 0; i < cl; i++) { net::ApSeen c = {}; c.kind = 1; memcpy(c.bssid, b, 6); c.client[3] = i + 1; c.client[5] = seq; net::apSubmit(c); }
+    }
+    else if (!strcmp(cmd, "mine")) { int i = net::findAp((const uint8_t*)""); for (auto& x : net::aps) if (x.used && !strcmp(x.ssid, arg)) { net::setMine(x, true); break; } }
+    else if (!strcmp(cmd, "clear")) { clearDevs(); nth = 0; for (auto& x : net::aps) x = {}; net::myPinned = false; }
     else if (!strcmp(cmd, "freeze")) freeze = atoi(arg);
     else { fprintf(stderr, "unknown command: %s\n", cmd); return 1; }
   }

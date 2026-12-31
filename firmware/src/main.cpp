@@ -358,6 +358,22 @@ static void wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
     wifiHit(CAT_CAMERA, M_CAM_OUI, 2, addr2, rssi, "");
   }
 
+  // Network audit: read the security a beacon / probe-response advertises.
+  if (auditOn && mgmt && (subtype == 8 || subtype == 5)) {
+    net::ApSeen ap;
+    if (net::apParse(p, len, rssi, curChannel, ap)) xQueueSend(apQ, &ap, 0);
+  }
+  // Network audit: note a client talking to an AP, to count devices on it.
+  if (auditOn && !mgmt && type == WIFI_PKT_DATA) {
+    bool toDS = p[1] & 0x01, fromDS = p[1] & 0x02;
+    net::ApSeen c = {};
+    c.kind = 1;
+    if (toDS && !fromDS) { memcpy(c.bssid, addr1, 6); memcpy(c.client, addr2, 6); }
+    else if (fromDS && !toDS) { memcpy(c.bssid, addr2, 6); memcpy(c.client, addr1, 6); }
+    else c.kind = 2;
+    if (c.kind == 1 && !(c.client[0] & 0x01)) xQueueSend(apQ, &c, 0);
+  }
+
   // SSIDs in beacons, probe responses and directed probes
   if (mgmt && (subtype == 8 || subtype == 5 || subtype == 4)) {
     int off = subtype == 4 ? 24 : 36;
@@ -1009,6 +1025,16 @@ static void serialCommands() {
       uint8_t m[6] = {0x02, 0x11, 0x22, 0x33, 0x44, (uint8_t)(0x50 + seq++)};
       pushHit(CAT_AXON, M_BLE_NAME, 3, m, -61, 0, "RotUnit-77");
     }
+    else if (!strncmp(cmd, "fakeap ", 7)) {
+      net::ApSeen a = {}; int sec = 0, pmf = 0, wps = 0, off = 0;
+      sscanf(cmd + 7, "%d %d %d %n", &sec, &pmf, &wps, &off);
+      static uint8_t seq = 0; seq++;
+      uint8_t b[6] = {0x24, 0xa4, 0x3c, 0x10, 0x20, seq}; memcpy(a.bssid, b, 6);
+      strlcpy(a.ssid, cmd + 7 + off, sizeof(a.ssid));
+      a.channel = 6; a.rssi = -40 - seq; a.sec = sec; a.pmf = pmf; a.wps = wps;
+      a.cipher = sec >= net::SEC_WPA2 ? net::CIP_CCMP : sec == net::SEC_WPA ? net::CIP_TKIP : net::CIP_NONE;
+      auditOn = true; net::apSubmit(a);
+    }
     else if (!strcmp(cmd, "fakecanary")) {
       static const uint8_t m[6] = {0x02, 0xca, 0x11, 0x7a, 0xb1, 0x70};
       pushHit(CAT_CANARY, M_CANARY_AP, 4, m, -57, 6, canarySsid[0] ? canarySsid : "my-canary");
@@ -1269,6 +1295,7 @@ void setup() {
   pushFrame();
 
   hitQ = xQueueCreate(48, sizeof(Hit));
+  apQ = xQueueCreate(24, sizeof(net::ApSeen));
   wifiStart();
   bleStart();
   mesh::begin();
@@ -1337,6 +1364,8 @@ void loop() {
 
   Hit h;
   while (xQueueReceive(hitQ, &h, 0) == pdTRUE) handleHit(h);
+  net::ApSeen ap;
+  while (xQueueReceive(apQ, &ap, 0) == pdTRUE) net::apSubmit(ap);
 
   if (now - lastDeauth >= DEAUTH_WINDOW_MS) {
     lastDeauth = now;

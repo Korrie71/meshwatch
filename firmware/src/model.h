@@ -7,8 +7,9 @@
 #include <Preferences.h>
 #include "signatures.h"
 #include "mesh.h"
+#include "netaudit.h"
 
-#define FW_VERSION "3.1.0"
+#define FW_VERSION "3.2.0"
 
 // ------------------------------------------------------------------- config
 #define CHANNEL_DWELL_MS   250
@@ -55,6 +56,7 @@ struct Dev {
 static Dev devs[MAX_DEVS];
 static uint16_t nextId = 1;
 static QueueHandle_t hitQ;
+static QueueHandle_t apQ;      // net::ApSeen sightings from the WiFi task
 
 static bool muted = false;
 static uint16_t scanMask = SCAN_ALL;  // bit per Cat: what to scan for (needs >8 bits)
@@ -126,6 +128,7 @@ static bool fwdOn = false;
 static uint8_t fwdCh = 0;
 static bool reportOn = false;   // periodic in-range summary to the mesh
 static uint8_t brightness = 90;
+static bool auditOn = false;      // maintain the AP table only while the audit is in use
 static bool stealthOn = false;      // stop advertising, passive scan, mute
 static bool bannerTeam = false;     // tint the message banner as a team alert
 static uint32_t bleDebugUntil = 0;  // when >now, dump every BLE advert over USB
