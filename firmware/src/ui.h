@@ -17,11 +17,30 @@ static int convoyUnits();
 
 // ------------------------------------------------------------------- theme
 #define RGB565(r, g, b) (uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3))
-static const uint16_t
+static uint16_t
   C_BG    = RGB565(8, 24, 28),     C_SURF  = RGB565(18, 42, 47),   C_SEL  = RGB565(32, 64, 68),
   C_TEXT  = RGB565(248, 240, 222), C_DIM   = RGB565(164, 178, 168), C_FAINT = RGB565(88, 120, 120),
   C_BRAND = RGB565(61, 220, 151),  C_BAD   = RGB565(255, 92, 97),  C_AMBER = RGB565(255, 190, 70),
   C_INK   = RGB565(4, 18, 21);
+
+// Swappable colour themes. bad/amber stay alert-coloured in every one so the
+// detector reads the same; only the surfaces and the accent change character.
+struct Palette { uint16_t bg, surf, sel, text, dim, faint, brand, bad, amber, ink; const char* name; };
+static const Palette THEMES[] = {
+  {RGB565(8,24,28),  RGB565(18,42,47),  RGB565(32,64,68),  RGB565(248,240,222), RGB565(164,178,168), RGB565(88,120,120),  RGB565(61,220,151),  RGB565(255,92,97),  RGB565(255,190,70),  RGB565(4,18,21),  "Mint"},
+  {RGB565(22,17,14), RGB565(44,34,28),  RGB565(70,54,44),  RGB565(250,238,222), RGB565(192,172,150), RGB565(124,102,84),  RGB565(255,150,58),  RGB565(255,96,92),  RGB565(255,214,120), RGB565(24,16,10), "Ember"},
+  {RGB565(9,16,30),  RGB565(22,34,54),  RGB565(38,56,84),  RGB565(234,242,255), RGB565(150,170,202), RGB565(82,106,142),  RGB565(78,190,255),  RGB565(255,98,122), RGB565(255,200,92),  RGB565(5,10,22),  "Ice"},
+  {RGB565(18,13,30), RGB565(38,28,56),  RGB565(60,46,86),  RGB565(244,236,255), RGB565(180,164,204), RGB565(116,98,146),  RGB565(201,122,255), RGB565(255,92,134), RGB565(255,198,98),  RGB565(13,8,24),  "Violet"},
+  {RGB565(5,13,8),   RGB565(13,30,18),  RGB565(24,50,32),  RGB565(212,255,222), RGB565(132,194,152), RGB565(72,124,88),   RGB565(96,240,146),  RGB565(255,120,110),RGB565(232,228,120), RGB565(3,11,6),   "Phosphor"},
+};
+#define THEME_COUNT ((int)(sizeof(THEMES) / sizeof(THEMES[0])))
+static uint8_t theme = 0;
+static void applyTheme(uint8_t t) {
+  theme = t % THEME_COUNT;
+  const Palette& p = THEMES[theme];
+  C_BG = p.bg; C_SURF = p.surf; C_SEL = p.sel; C_TEXT = p.text; C_DIM = p.dim;
+  C_FAINT = p.faint; C_BRAND = p.brand; C_BAD = p.bad; C_AMBER = p.amber; C_INK = p.ink;
+}
 
 static const char* const CAT_NAME[CAT_COUNT] = {
   "Flock", "Raven", "Axon", "Tracker", "Glasses", "Deauth", "Beacon", "Mesh",
@@ -49,7 +68,7 @@ static const int CANNED_COUNT = sizeof(CANNED) / sizeof(CANNED[0]);
 // ------------------------------------------------------------------- state
 enum Screen : uint8_t { SCR_DETECT, SCR_MENU, SCR_MESH, SCR_THREAD, SCR_COMPOSE, SCR_TYPE, SCR_SETTINGS,
                         SCR_GROUP, SCR_PICK, SCR_FILTER, SCR_FIND, SCR_TRACK, SCR_BASELINE, SCR_RADAR,
-                        SCR_SUMMARY, SCR_AUDIT, SCR_AUDIT1, SCR_AIRSPACE, SCR_GAMES, SCR_DASH, SCR_SNAKE };
+                        SCR_SUMMARY, SCR_AUDIT, SCR_AUDIT1, SCR_AIRSPACE, SCR_GAMES, SCR_DASH, SCR_SNAKE, SCR_BREAKOUT, SCR_DODGE, SCR_PONG };
 
 struct Input {
   bool a, b, aHold, bHold;          // events: click, or held long enough
@@ -938,12 +957,12 @@ static void finishTyping(bool accept) {
 
 // ---------------------------------------------------------------- settings
 enum Setting : uint8_t { ST_RADIO, ST_PIN, ST_FWD, ST_FWDCH, ST_REPORT, ST_ANNOUNCE, ST_SOUND, ST_CLOSE,
-                         ST_CANARY, ST_IGNORED, ST_BRIGHT, ST_SLEEP, ST_ZONE, ST_STEALTH, ST_LOCK, ST_DURESS };
+                         ST_CANARY, ST_IGNORED, ST_BRIGHT, ST_SLEEP, ST_THEME, ST_ZONE, ST_STEALTH, ST_LOCK, ST_DURESS };
 struct Group { const char* name; uint8_t n; Setting item[6]; };
 static const Group GROUPS[] = {
   {"Mesh radio",       6, {ST_RADIO, ST_PIN, ST_FWD, ST_FWDCH, ST_REPORT, ST_ANNOUNCE}},
   {"Sound and alerts", 4, {ST_SOUND, ST_CLOSE, ST_CANARY, ST_IGNORED}},
-  {"Display, clock",    3, {ST_BRIGHT, ST_SLEEP, ST_ZONE}},
+  {"Display, clock",    4, {ST_BRIGHT, ST_SLEEP, ST_THEME, ST_ZONE}},
   {"Privacy and lock", 3, {ST_STEALTH, ST_LOCK, ST_DURESS}},
 };
 static const int GROUP_COUNT = sizeof(GROUPS) / sizeof(GROUPS[0]);
@@ -1014,6 +1033,7 @@ static void drawGroup() {
         else if (screenOffSecs) snprintf(r.right, sizeof(r.right), "%u s", screenOffSecs);
         else strcpy(r.right, "never");
         break;
+      case ST_THEME: nm = "Colour theme"; strcpy(r.right, THEMES[theme].name); break;
       case ST_ZONE: nm = "Time zone"; strcpy(r.right, ZONES[zone].name); break;
       case ST_STEALTH: nm = "Stealth, no beacon"; r.on = stealthOn; break;
       case ST_LOCK: nm = "Lock at start"; r.on = lockOn; break;
@@ -1066,6 +1086,7 @@ static void changeSetting(Setting s) {
       screenOffSecs = screenOffSecs == 0 ? 15 : screenOffSecs == 15 ? 60 : screenOffSecs == 60 ? 300 : 0;
       uiPrefs.putUShort("soff", screenOffSecs);
       break;
+    case ST_THEME: applyTheme((theme + 1) % THEME_COUNT); uiPrefs.putUChar("theme", theme); break;
     case ST_ZONE: setZone((zone + 1) % ZONE_COUNT); uiPrefs.putUChar("zone", zone); break;
     case ST_STEALTH:
       stealthOn = !stealthOn;
@@ -1635,6 +1656,9 @@ static void drawFrame(uint32_t now) {
     case SCR_GAMES:    drawGames(); break;
     case SCR_DASH:     drawDash(); break;
     case SCR_SNAKE:    drawSnake(); break;
+    case SCR_BREAKOUT: drawBreakout(); break;
+    case SCR_DODGE:    drawDodge(); break;
+    case SCR_PONG:     drawPong(); break;
   }
   g::noclip();
   snap = false;
@@ -1803,8 +1827,8 @@ static void handleInput(const Input& in) {
     case SCR_AIRSPACE: break;
 
     case SCR_GAMES:
-      if (b) gamePick ^= 1;
-      if (a) { if (gamePick == 0) { dashReset(); openScreen(SCR_DASH); } else { snakeReset(); openScreen(SCR_SNAKE); } }
+      if (b) gamePick = (gamePick + 1) % GAME_COUNT;
+      if (a) gameStart(gamePick);
       break;
 
     case SCR_DASH:
@@ -1815,6 +1839,21 @@ static void handleInput(const Input& in) {
       if (snDead) { if (a) snakeReset(); }
       else if (a) snTurn = -1;
       else if (b) snTurn = 1;
+      break;
+
+    case SCR_BREAKOUT:
+      if (bkDead) { if (a) brickReset(); }
+      else { if (a) bkTgt -= 26; if (b) bkTgt += 26; }
+      break;
+
+    case SCR_DODGE:
+      if (dgDead) { if (a) dodgeReset(); }
+      else { if (a) dgTgt -= 26; if (b) dgTgt += 26; }
+      break;
+
+    case SCR_PONG:
+      if (pgDead) { if (a) pongReset(); }
+      else { if (a) pgTgt -= 22; if (b) pgTgt += 22; }
       break;
 
     case SCR_AUDIT: {

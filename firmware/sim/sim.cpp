@@ -138,6 +138,7 @@ int main(int argc, char** argv) {
       net::apSubmit(a);
       for (int i = 0; i < cl; i++) { net::ApSeen c = {}; c.kind = 1; memcpy(c.bssid, b, 6); c.client[3] = i + 1; c.client[5] = seq; net::apSubmit(c); }
     }
+    else if (!strcmp(cmd, "theme")) applyTheme(atoi(arg));
     else if (!strcmp(cmd, "chan")) { int c, v; sscanf(arg, "%d %d", &c, &v); if (c >= 1 && c <= 13) chanLoad[c] = v; }
     else if (!strcmp(cmd, "netalert")) { bannerAlert = true; bannerConvoy = 0; bannerConv = -1; bannerDev = -1;
       int k = atoi(arg); strlcpy(alertTitle, k == 1 ? "Evil twin" : "Network weakened", sizeof(alertTitle));

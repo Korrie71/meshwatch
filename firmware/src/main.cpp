@@ -1301,6 +1301,7 @@ void setup() {
   duressPin = uiPrefs.getUInt("duress", 0);
   uiPrefs.remove("evlog");   // drop any evidence log saved by older firmware
   setZone(uiPrefs.getUChar("zone", 0));
+  applyTheme(uiPrefs.getUChar("theme", 0));
   M5.Display.setRotation(1);
   M5.Display.setBrightness(brightness);
   M5.BtnA.setHoldThresh(HOLD_MS);

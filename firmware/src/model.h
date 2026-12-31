@@ -9,7 +9,7 @@
 #include "mesh.h"
 #include "netaudit.h"
 
-#define FW_VERSION "3.4.0"
+#define FW_VERSION "3.5.0"
 
 // ------------------------------------------------------------------- config
 #define CHANNEL_DWELL_MS   250

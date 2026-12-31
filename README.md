@@ -38,7 +38,7 @@ pio run -t upload
 ### Flash the prebuilt binary manually
 
 ```sh
-esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v3.4.0-8MB.bin
+esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v3.5.0-8MB.bin
 ```
 
 
@@ -198,10 +198,30 @@ quiet air. Passive, like the rest: it only counts what it already receives.
 
 ### Games
 
-A **Games** bead, for when you are waiting on something. **Dash** is a one-button
-runner -- tap A to jump, twice for a double jump, and clear the posts. **Snake**
-is the classic -- A turns left, B turns right, eat the dot and grow. Each keeps a
-best score. Hold B to leave, like everywhere else.
+A **Games** bead, for when you are waiting on something -- five of them now, each
+with a best score kept in flash, each drawn on the same renderer as the rest of
+the UI:
+
+- **Dash** -- a one-button runner. Tap A to jump, twice for a double jump.
+- **Snake** -- the classic. A turns left, B turns right.
+- **Breakout** -- tap A / B to slide the paddle, clear the brick wall, the board
+  refills when you finish it.
+- **Dodge** -- slide left and right to miss the falling blocks as they speed up.
+- **Pong** -- against a tireless opponent; A and B move your paddle, every return
+  scores and the ball quickens.
+
+Hold B to leave, like everywhere else.
+
+![Games](docs/games.png)
+
+### Colour themes
+
+Five of them, under **Settings - Display - Colour theme**: **Mint** (the default),
+**Ember**, **Ice**, **Violet** and **Phosphor**. The accent runs through the whole
+interface; alert colours stay red and amber in every theme so the detector always
+reads the same. The choice is remembered across reboots.
+
+![Themes](docs/themes.png)
 
 ### Battery
 
