@@ -38,7 +38,7 @@ pio run -t upload
 ### Flash the prebuilt binary manually
 
 ```sh
-esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v3.0.1-8MB.bin
+esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v3.1.0-8MB.bin
 ```
 
 
@@ -131,7 +131,9 @@ To change the preset messages, edit `CANNED` in `firmware/src/ui.h`.
 chosen channel, at most once per device per 10 minutes. It is off by default.
 
 The home screen gives a verdict first ("All clear", "2 threats", "Following
-you") and lists what is around you, most important first. The menu has Messages,
+you") and shows every device as a strand that leads to you, most important first.
+The bead on a strand slides closer as the signal gets stronger, and the strand of
+a threat trembles. The menu is a string of beads: Messages,
 Radar, Signal finder, Sweep summary, Baseline watch, Scan filters and Settings.
 Categories switched off in Scan filters are not scanned for, and the choice is
 remembered across restarts.
@@ -203,7 +205,8 @@ Other features:
 
 ### How the interface is built
 
-- `firmware/src/ui.h`: screens, navigation and motion. All movement follows
+- `firmware/src/ui.h`: screens, navigation and motion. Lists, menus and strands
+  are drawn as threads that twang when something moves (`strand`, `twang`). All movement follows
   elapsed time, so it looks the same at any frame rate. Lists keep the cursor on
   the same device when the order changes.
 - `firmware/src/gfx.h`: a small anti-aliased renderer for the 240x135 screen.
@@ -213,7 +216,7 @@ Other features:
 - `firmware/src/model.h`: the detection table and settings.
 - `firmware/tools/mkfont.py`: regenerates the font tables.
 
-On a StickS3 a frame takes 4 to 9 ms to draw and animations run at 45 to 60
+On a StickS3 a frame takes 4 to 9 ms to draw and animations run at about 50
 frames per second. After 30 s without a button press the rate drops to save power.
 
 The same interface code runs on a PC, which is the quickest way to try a change:

@@ -83,8 +83,43 @@ static void rrect(float x, float y, float w, float h, float r, uint16_t c, int a
   }
 }
 
-static inline void disc(float x, float y, float r, uint16_t c, int a = 255) {
-  rrect(x - r, y - r, 2 * r, 2 * r, r, c, a);
+// Filled circle: solid spans, with only the rim blended pixel by pixel.
+static void disc(float x, float y, float r, uint16_t c, int a = 255) {
+  if (r <= 0) return;
+  int ya = (int)floorf(y - r - 0.5f), yb = (int)ceilf(y + r + 0.5f);
+  if (ya < cy0) ya = cy0;
+  if (yb > cy1) yb = cy1;
+  float ro = r + 0.5f, ri = r - 0.5f;
+  for (int j = ya; j < yb; j++) {
+    float dy = j + 0.5f - y, d2 = dy * dy, qo = ro * ro - d2;
+    if (qo <= 0) continue;
+    float ho = sqrtf(qo);
+    int xa = (int)floorf(x - ho), xb = (int)ceilf(x + ho), ia = xb, ib = xb;
+    if (ri > 0 && ri * ri > d2) {
+      float hi = sqrtf(ri * ri - d2);
+      ia = (int)ceilf(x - hi - 0.5f); ib = (int)floorf(x + hi + 0.5f);
+      if (ib > ia) span(ia, ib, j, c, a); else ia = ib = xb;
+    }
+    for (int i = xa; i < xb; i++) {
+      if (i == ia && ib > ia) { i = ib - 1; continue; }
+      float dx = i + 0.5f - x;
+      px(i, j, c, (int)(cover(sqrtf(dx * dx + d2) - r) * a));
+    }
+  }
+}
+
+// A large filled circle, drawn as spans: much faster than disc() at this size.
+static void blob(float x, float y, float r, uint16_t c, int a = 255) {
+  for (int j = cy0; j < cy1; j++) {
+    float dy = j + 0.5f - y, q = r * r - dy * dy;
+    if (q <= 0) continue;
+    float h = sqrtf(q), l = x - h, e = x + h;
+    int il = (int)ceilf(l), ie = (int)floorf(e);
+    if (ie < il) continue;
+    span(il, ie, j, c, a);
+    px(il - 1, j, c, (int)((il - l) * a));
+    px(ie, j, c, (int)((e - ie) * a));
+  }
 }
 
 // Circle outline, or the part of it from the top, clockwise, up to frac 0..1.
@@ -111,25 +146,36 @@ static void ring(float x, float y, float r, float t, uint16_t c, int a = 255, fl
   }
 }
 
-// Round-ended line of thickness t.
+// Round-ended line of thickness t. Each row only visits the pixels near the line.
 static void line(float x0, float y0, float x1, float y1, float t, uint16_t c, int a = 255) {
   float r = t / 2, dx = x1 - x0, dy = y1 - y0, l2 = dx * dx + dy * dy;
-  int xa = (int)floorf(fminf(x0, x1) - r - 1), xb = (int)ceilf(fmaxf(x0, x1) + r + 1);
-  int ya = (int)floorf(fminf(y0, y1) - r - 1), yb = (int)ceilf(fmaxf(y0, y1) + r + 1);
+  if (l2 < 0.01f) { disc(x0, y0, r, c, a); return; }
+  float len = sqrtf(l2), inv = 1 / len, ux = dx * inv, uy = dy * inv, m = r + 0.5f;
+  int xa = (int)floorf(fminf(x0, x1) - m), xb = (int)ceilf(fmaxf(x0, x1) + m);
+  int ya = (int)floorf(fminf(y0, y1) - m), yb = (int)ceilf(fmaxf(y0, y1) + m);
   if (xa < cx0) xa = cx0;
   if (xb > cx1) xb = cx1;
   if (ya < cy0) ya = cy0;
   if (yb > cy1) yb = cy1;
-  for (int j = ya; j < yb; j++)
-    for (int i = xa; i < xb; i++) {
-      float vx = i + 0.5f - x0, vy = j + 0.5f - y0;
-      float u = l2 > 0 ? (vx * dx + vy * dy) / l2 : 0;
-      u = u < 0 ? 0 : u > 1 ? 1 : u;
-      vx -= u * dx; vy -= u * dy;
-      float d2 = vx * vx + vy * vy;
-      if (d2 > (r + 1) * (r + 1)) continue;
-      px(i, j, c, (int)(cover(sqrtf(d2) - r) * a));
+  bool steep = fabsf(uy) > 0.02f;
+  float slope = steep ? dx / dy : 0, half = steep ? m / fabsf(uy) : 0;
+  for (int j = ya; j < yb; j++) {
+    float vy = j + 0.5f - y0;
+    int s = xa, e = xb;
+    if (steep) {                                      // where the endless line crosses this row
+      float mid = x0 + vy * slope;
+      int l = (int)floorf(mid - half - 0.5f), h = (int)ceilf(mid + half + 0.5f);
+      if (l > s) s = l;
+      if (h < e) e = h;
     }
+    for (int i = s; i < e; i++) {
+      float vx = i + 0.5f - x0, u = vx * ux + vy * uy, d;
+      if (u < 0) d = sqrtf(vx * vx + vy * vy);
+      else if (u > len) { float ex = i + 0.5f - x1, ey = j + 0.5f - y1; d = sqrtf(ex * ex + ey * ey); }
+      else d = fabsf(vx * uy - vy * ux);
+      if (d < m) px(i, j, c, (int)(cover(d - r) * a));
+    }
+  }
 }
 
 static inline const Glyph* glyph(const Font& f, char ch) {

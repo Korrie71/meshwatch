@@ -8,7 +8,7 @@
 #include "signatures.h"
 #include "mesh.h"
 
-#define FW_VERSION "3.0.1"
+#define FW_VERSION "3.1.0"
 
 // ------------------------------------------------------------------- config
 #define CHANNEL_DWELL_MS   250
