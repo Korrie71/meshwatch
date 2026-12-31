@@ -38,7 +38,7 @@ pio run -t upload
 ### Flash the prebuilt binary manually
 
 ```sh
-esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v3.2.0-8MB.bin
+esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v3.3.0-8MB.bin
 ```
 
 
@@ -134,8 +134,8 @@ The home screen gives a verdict first ("All clear", "2 threats", "Following
 you") and shows every device as a strand that leads to you, most important first.
 The bead on a strand slides closer as the signal gets stronger, and the strand of
 a threat trembles. The menu is a string of beads: Messages,
-Radar, Signal finder, Sweep summary, Baseline watch, Network audit, Scan filters
-and Settings.
+Radar, Signal finder, Sweep summary, Baseline watch, Network audit, Airspace,
+Scan filters and Settings.
 Categories switched off in Scan filters are not scanned for, and the choice is
 remembered across restarts.
 
@@ -176,12 +176,25 @@ own network -- for the full report:
 - a short list of weaknesses, and an A-to-F grade.
 
 Hold A on your own network to mark it as yours; it then sorts to the top and an
-**evil twin** -- another radio advertising the same name -- is flagged.
+**evil twin** -- another radio advertising the same name -- is flagged. Once
+marked, MeshWatch keeps a quiet eye on it: if an evil twin appears, or if your
+network's own protection drops (Protected Management Frames switched off, WPS
+switched on, encryption weakened) compared with when you pinned it, it raises an
+alert -- and forwards it over the mesh if message forwarding is on. The pin
+survives a reboot.
 
 Like everything else here, the audit only listens. MeshWatch does not transmit
 deauth, beacon-spam or other attacks: those jam shared airwaves and hit every
 device in range, and the passive 802.11w check answers the same question without
 breaking the air for your neighbours.
+
+### Airspace
+
+**Airspace** draws how busy each 2.4 GHz channel is, measured from the frames
+MeshWatch hears while it hops the band, with a dot per access point sitting on
+each channel. The three non-overlapping channels -- 1, 6 and 11 -- are marked,
+and the header names the clearest of them, so you can move your own router onto
+quiet air. Passive, like the rest: it only counts what it already receives.
 
 - **Geotagging**: when the radio reports a GPS/advert position (e.g. a Wio
   Tracker), every detection is stamped with latitude and longitude, and forwarded

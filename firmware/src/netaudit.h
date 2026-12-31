@@ -51,6 +51,17 @@ static uint8_t myBssid[6];
 static bool myPinned = false;
 static char myName[33] = "";
 
+// Watch of the pinned network: an alert if it is impersonated (evil twin) or
+// its own protection weakens. Compared against the posture seen when pinned.
+static uint8_t baseSec = 0, basePmf = 0;
+static bool baseWps = false, weakFired = false;
+static uint8_t watchKind = 0;                 // 0 none, 1 evil twin, 2 weakened
+static char watchText[72] = "";
+static uint32_t watchAt = 0;
+static uint8_t lastEvil[6] = {0};
+#define WATCH_COOLDOWN 300000
+static int takeWatch() { int k = watchKind; watchKind = 0; return k; }
+
 // 00:0F:AC (RSN) / 00:50:F2 (WPA, WPS) suite selectors.
 static inline bool oui(const uint8_t* p, uint8_t a, uint8_t b, uint8_t c) {
   return p[0] == a && p[1] == b && p[2] == c;
@@ -190,10 +201,42 @@ static int apCount() { int n = 0; for (auto& a : aps) n += a.used; return n; }
 
 static void setMine(const Ap& a, bool on) {
   myPinned = on;
-  if (on) { memcpy(myBssid, a.bssid, 6); strlcpy(myName, a.ssid, sizeof(myName)); }
+  if (on) {
+    memcpy(myBssid, a.bssid, 6); strlcpy(myName, a.ssid, sizeof(myName));
+    baseSec = a.sec; basePmf = a.pmf; baseWps = a.wps; weakFired = false;
+    memset(lastEvil, 0, 6);
+  }
   for (auto& x : aps) {
     x.mine = on && !memcmp(x.bssid, myBssid, 6);
     x.evilTwin = myPinned && myName[0] && !x.hidden && !strcmp(x.ssid, myName) && memcmp(x.bssid, myBssid, 6);
+  }
+}
+
+// Restore a pin saved across reboots, with the posture it had then.
+static void restorePin(const uint8_t* bssid, const char* name, uint8_t sec, uint8_t pmf, bool wps) {
+  memcpy(myBssid, bssid, 6);
+  strlcpy(myName, name, sizeof(myName));
+  myPinned = true;
+  baseSec = sec; basePmf = pmf; baseWps = wps; weakFired = false;
+}
+
+// Raise a watch event (once per cooldown) when the pinned network is spoofed or
+// weakens. Called from apSubmit after a.mine / a.evilTwin are settled.
+static void watchCheck(const Ap& a) {
+  uint32_t now = millis();
+  if (a.mine) {
+    bool weak = a.pmf < basePmf || (a.wps && !baseWps) || (baseSec >= SEC_WPA2 && a.sec < baseSec);
+    if (weak && !weakFired && (watchKind == 0) && now - watchAt > WATCH_COOLDOWN) {
+      watchKind = 2; watchAt = now; weakFired = true;
+      strlcpy(watchText, a.pmf < basePmf ? "Protected Management Frames turned off"
+            : (a.wps && !baseWps) ? "WPS was switched on"
+            : "Encryption is weaker than before", sizeof(watchText));
+    }
+    if (!weak) weakFired = false;
+  }
+  if (a.evilTwin && memcmp(lastEvil, a.bssid, 6) && watchKind == 0 && now - watchAt > WATCH_COOLDOWN) {
+    watchKind = 1; watchAt = now; memcpy(lastEvil, a.bssid, 6);
+    strlcpy(watchText, "Another radio is using your network's name", sizeof(watchText));
   }
 }
 
@@ -233,6 +276,7 @@ static void apSubmit(const ApSeen& s) {
   a.last = now;
   a.mine = myPinned && !memcmp(a.bssid, myBssid, 6);
   a.evilTwin = myPinned && myName[0] && !a.hidden && !strcmp(a.ssid, myName) && memcmp(a.bssid, myBssid, 6);
+  if (myPinned) watchCheck(a);
 }
 
 }  // namespace net

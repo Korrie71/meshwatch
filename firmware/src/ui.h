@@ -49,7 +49,7 @@ static const int CANNED_COUNT = sizeof(CANNED) / sizeof(CANNED[0]);
 // ------------------------------------------------------------------- state
 enum Screen : uint8_t { SCR_DETECT, SCR_MENU, SCR_MESH, SCR_THREAD, SCR_COMPOSE, SCR_TYPE, SCR_SETTINGS,
                         SCR_GROUP, SCR_PICK, SCR_FILTER, SCR_FIND, SCR_TRACK, SCR_BASELINE, SCR_RADAR,
-                        SCR_SUMMARY, SCR_AUDIT, SCR_AUDIT1 };
+                        SCR_SUMMARY, SCR_AUDIT, SCR_AUDIT1, SCR_AIRSPACE };
 
 struct Input {
   bool a, b, aHold, bHold;          // events: click, or held long enough
@@ -389,6 +389,7 @@ static void icon(int id, float x, float y, uint16_t c, uint16_t bg) {   // 14x14
             g::line(x - 6, y - 5, x - 5, y + 2, 1.8f, c); g::line(x + 6, y - 5, x + 5, y + 2, 1.8f, c);
             g::line(x - 5, y + 2, x, y + 7, 1.8f, c); g::line(x + 5, y + 2, x, y + 7, 1.8f, c);
             g::line(x - 2.5f, y, x - 0.5f, y + 2.5f, 1.8f, c); g::line(x - 0.5f, y + 2.5f, x + 3, y - 2, 1.8f, c); break;
+    case 8: g::line(x - 5, y + 5, x - 5, y + 1, 2.4f, c); g::line(x, y + 5, x, y - 6, 2.4f, c); g::line(x + 5, y + 5, x + 5, y - 2, 2.4f, c); break;
   }
 }
 
@@ -597,7 +598,7 @@ static void drawDetect() {
 }
 
 // -------------------------------------------------------------------- menu
-enum { MN_MESSAGES, MN_RADAR, MN_FINDER, MN_SUMMARY, MN_BASELINE, MN_AUDIT, MN_FILTER, MN_SETTINGS, MN_COUNT };
+enum { MN_MESSAGES, MN_RADAR, MN_FINDER, MN_SUMMARY, MN_BASELINE, MN_AUDIT, MN_AIRSPACE, MN_FILTER, MN_SETTINGS, MN_COUNT };
 static int32_t rowKey(int i) { return i; }
 
 static void menuInfo(int i, char* out, size_t cap, uint16_t* c) {
@@ -637,6 +638,12 @@ static void menuInfo(int i, char* out, size_t cap, uint16_t* c) {
       else strlcpy(out, "Wi-Fi security of your network", cap);
       break;
     }
+    case MN_AIRSPACE: {
+      int busiest = 1; for (int c = 1; c <= 13; c++) if (chanLoad[c] > chanLoad[busiest]) busiest = c;
+      if (chanLoad[busiest] > 1) snprintf(out, cap, "2.4 GHz use, busiest ch %d", busiest);
+      else strlcpy(out, "2.4 GHz channel use", cap);
+      break;
+    }
     case MN_SETTINGS: strlcpy(out, "radio, sound, display, lock", cap); break;
   }
 }
@@ -644,7 +651,7 @@ static void menuInfo(int i, char* out, size_t cap, uint16_t* c) {
 // One long string of beads, running round. The chosen one hangs lowest.
 static void drawMenu() {
   static const char* const NAME[] = {"Messages", "Radar", "Signal finder", "Sweep summary",
-                                     "Baseline watch", "Network audit", "Scan filters", "Settings"};
+                                     "Baseline watch", "Network audit", "Airspace", "Scan filters", "Settings"};
   header("Menu");
   hints = {"open", "next", nullptr, "back"};
   static float pos = 0;
@@ -1443,6 +1450,43 @@ static void drawAudit1() {
   }
 }
 
+
+// --------------------------------------------------------------- airspace
+// How busy each 2.4 GHz channel is, from the frames heard while hopping, plus
+// how many access points sit on it. Helps pick a clean channel for your own AP.
+// The three non-overlapping channels, 1 / 6 / 11, are marked.
+static void drawAirspace() {
+  header("Airspace");
+  hints = {nullptr, nullptr, nullptr, "back"};
+  int apOn[14] = {0};
+  for (auto& a : net::aps) if (a.used && a.channel >= 1 && a.channel <= 13) apOn[a.channel]++;
+  float mx = 1;
+  for (int c = 1; c <= 13; c++) mx = fmaxf(mx, chanLoad[c]);
+  int best = 1;                                        // clearest of the non-overlapping three
+  for (int c : {1, 6, 11}) if (chanLoad[c] < chanLoad[best]) best = c;
+
+  char sub[48];
+  if (mx > 1) snprintf(sub, sizeof(sub), "%d networks   clearest: channel %d", net::apCount(), best);
+  else strlcpy(sub, "Listening across the band...", sizeof(sub));
+  g::text(F_SMALL, 10, 24, sub, mx > 1 ? C_BRAND : C_DIM);
+
+  static float shown[14] = {0};
+  const int base = 112, top = 42, step = 17, bw = 14, x0 = 9;
+  for (int c = 1; c <= 13; c++) {
+    int x = x0 + (c - 1) * step;
+    bool key = c == 1 || c == 6 || c == 11;
+    float lv = clamp01(chanLoad[c] / mx);
+    shown[c] = glide(shown[c], lv, 8, 0.004f);
+    int h = (int)(shown[c] * (base - top));
+    uint16_t col = lv > 0.66f ? C_BAD : lv > 0.33f ? C_AMBER : C_BRAND;
+    g::rrect(x, top, bw, base - top, 3, C_SURF, 90);
+    if (h > 2) g::rrect(x, base - h, bw, h, 3, col);
+    for (int k = 0; k < apOn[c] && k < 5; k++) g::disc(x + bw / 2.0f, base - h - 6 - k * 5, 1.8f, C_TEXT);
+    char n[3]; snprintf(n, sizeof(n), "%d", c);
+    g::textC(key ? F_BOLD : F_SMALL, x + bw / 2, base + 3, n, key ? C_TEXT : C_FAINT);
+  }
+}
+
 // ------------------------------------------------------------------ alerts
 // A full-screen sheet that drops in over whatever is showing. Its text is kept
 // here, so it can still slide away after the alert itself is over.
@@ -1452,13 +1496,19 @@ static uint32_t sheetFrom = 0;
 
 static bool bannerActive() {
   return screen != SCR_TYPE && (int32_t)(bannerUntil - uiNow) > 0 &&
-         (bannerConvoy > 0 || bannerConv >= 0 || (bannerDev >= 0 && devs[bannerDev].used));
+         (bannerAlert || bannerConvoy > 0 || bannerConv >= 0 || (bannerDev >= 0 && devs[bannerDev].used));
 }
 
 static void fillSheet() {
   sheet.kicker[0] = sheet.detail[0] = sheet.line[0] = '\0';
   sheet.ink = C_INK;
-  if (bannerConvoy > 0) {
+  if (bannerAlert) {
+    sheet.bg = C_BAD;
+    strcpy(sheet.kicker, "Your network");
+    strlcpy(sheet.title, alertTitle, sizeof(sheet.title));
+    strlcpy(sheet.detail, alertLine, sizeof(sheet.detail));
+    sheet.a = "audit";
+  } else if (bannerConvoy > 0) {
     sheet.bg = C_BAD;
     strcpy(sheet.kicker, "Possible team tail");
     strcpy(sheet.title, "Convoy");
@@ -1577,6 +1627,7 @@ static void drawFrame(uint32_t now) {
     case SCR_SUMMARY:  drawSummary(); break;
     case SCR_AUDIT:    drawAudit(); break;
     case SCR_AUDIT1:   drawAudit1(); break;
+    case SCR_AIRSPACE: drawAirspace(); break;
   }
   g::noclip();
   snap = false;
@@ -1617,10 +1668,11 @@ static void handleInput(const Input& in) {
     lastInput = millis();
     if (bannerActive()) {                             // the press belongs to the alert
       int dev = bannerConvoy > 0 || bannerConv >= 0 ? -1 : bannerDev, cv = bannerConvoy > 0 ? -1 : bannerConv;
-      bool convoy = bannerConvoy > 0;
-      bannerUntil = uiNow; bannerConvoy = 0;
+      bool convoy = bannerConvoy > 0, alert = bannerAlert;
+      bannerUntil = uiNow; bannerConvoy = 0; bannerAlert = false;
       if (!in.a) return;
-      if (convoy) { if (screen != SCR_RADAR) openScreen(SCR_RADAR); }
+      if (alert) { if (screen != SCR_AUDIT) openScreen(SCR_AUDIT); }
+      else if (convoy) { if (screen != SCR_RADAR) openScreen(SCR_RADAR); }
       else if (cv >= 0) { curConv = cv; if (screen != SCR_THREAD) openScreen(SCR_THREAD); }
       else if (dev >= 0) openTrack(dev);
       return;
@@ -1639,7 +1691,7 @@ static void handleInput(const Input& in) {
     case SCR_MENU:
       if (b) nextSel(MN_COUNT, rowKey);
       if (a) {
-        static const Screen TO[MN_COUNT] = {SCR_MESH, SCR_RADAR, SCR_FIND, SCR_SUMMARY, SCR_BASELINE, SCR_AUDIT, SCR_FILTER, SCR_SETTINGS};
+        static const Screen TO[MN_COUNT] = {SCR_MESH, SCR_RADAR, SCR_FIND, SCR_SUMMARY, SCR_BASELINE, SCR_AUDIT, SCR_AIRSPACE, SCR_FILTER, SCR_SETTINGS};
         openScreen(TO[sel]);
       }
       break;
@@ -1741,6 +1793,7 @@ static void handleInput(const Input& in) {
       break;
 
     case SCR_RADAR: break;
+    case SCR_AIRSPACE: break;
 
     case SCR_AUDIT: {
       int n = rankAps();
@@ -1755,7 +1808,16 @@ static void handleInput(const Input& in) {
       if (in.aHold && idx >= 0) {
         bool on = !net::aps[idx].mine;
         net::setMine(net::aps[idx], on);
-        toast(on ? "Marked as your network" : "Unmarked");
+        if (on) {
+          uiPrefs.putBytes("mybss", net::aps[idx].bssid, 6);
+          uiPrefs.putString("myssid", net::aps[idx].ssid);
+          uiPrefs.putUChar("mysec", net::aps[idx].sec);
+          uiPrefs.putUChar("mypmf", net::aps[idx].pmf);
+          uiPrefs.putBool("mywps", net::aps[idx].wps);
+        } else {
+          uiPrefs.remove("mybss");
+        }
+        toast(on ? "Watching your network" : "Stopped watching");
       }
       break;
     }

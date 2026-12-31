@@ -294,6 +294,7 @@ static void wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
   int len = pkt->rx_ctrl.sig_len;
   int8_t rssi = pkt->rx_ctrl.rssi;
   if (len < 24 || rssi < RSSI_MIN) return;
+  if (curChannel >= 1 && curChannel <= 13) chanPkts[curChannel]++;
   const uint8_t* p = pkt->payload;
   const uint8_t* addr1 = p + 4;
   const uint8_t* addr2 = p + 10;
@@ -1195,6 +1196,26 @@ static int convoyUnits() {
   return n;
 }
 
+static void raiseNetAlert(int kind) {
+  wake();
+  bannerAlert = true; bannerConvoy = 0; bannerConv = -1; bannerDev = -1;
+  strlcpy(alertTitle, kind == 1 ? "Evil twin" : "Network weakened", sizeof(alertTitle));
+  strlcpy(alertLine, net::watchText, sizeof(alertLine));
+  bannerUntil = millis() + BANNER_MS + 2500;
+  if (!muted) { M5.Speaker.tone(2600, 110); M5.Speaker.tone(1700, 150, -1, false); }
+  char line[96];
+  snprintf(line, sizeof(line), "{\"t\":\"netalert\",\"kind\":%d}", kind);
+  sendLine(line);
+  if (fwdOn && mesh::state() == mesh::READY) {
+    int target = fwdConvIndex();
+    if (target >= 0) {
+      char text[MESH_TEXT_MAX + 1];
+      snprintf(text, sizeof(text), "[MW] NETWORK: %s (%s)", alertTitle, net::myName);
+      mesh::send(target, text);
+    }
+  }
+}
+
 static void raiseConvoy(int n) {
   uint32_t now = millis();
   wake();
@@ -1266,6 +1287,14 @@ void setup() {
     uiPrefs.getBytes("ign", ignHashes, ignBytes);
     ignCount = ignBytes / 2;
   }
+  if (uiPrefs.getBytesLength("mybss") == 6) {         // restore the pinned network
+    uint8_t b[6];
+    uiPrefs.getBytes("mybss", b, 6);
+    String nm = uiPrefs.getString("myssid", "");
+    net::restorePin(b, nm.c_str(), uiPrefs.getUChar("mysec", net::SEC_WPA2),
+                    uiPrefs.getUChar("mypmf", 0), uiPrefs.getBool("mywps", false));
+    auditOn = true;
+  }
   lockOn = uiPrefs.getBool("lockon", false);
   lockPin = uiPrefs.getUInt("lockpin", 0);
   duressPin = uiPrefs.getUInt("duress", 0);
@@ -1334,6 +1363,10 @@ void loop() {
     }
   } else if (now - lastHop >= CHANNEL_DWELL_MS) {
     lastHop = now;
+    if (curChannel >= 1 && curChannel <= 13) {         // smooth this channel's frame load
+      chanLoad[curChannel] = chanLoad[curChannel] * 0.7f + chanPkts[curChannel] * 0.3f;
+      chanPkts[curChannel] = 0;
+    }
     hopIdx = (hopIdx + 1) % HOP_COUNT;
     curChannel = HOP[hopIdx];
     esp_wifi_set_channel(curChannel, WIFI_SECOND_CHAN_NONE);
@@ -1449,6 +1482,7 @@ void loop() {
     autoReport();
   }
   convoyCheck();
+  if (int wk = net::takeWatch()) raiseNetAlert(wk);
 
   if (wantClear) {
     wantClear = false;

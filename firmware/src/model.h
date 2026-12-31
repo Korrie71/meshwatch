@@ -9,7 +9,7 @@
 #include "mesh.h"
 #include "netaudit.h"
 
-#define FW_VERSION "3.2.0"
+#define FW_VERSION "3.3.0"
 
 // ------------------------------------------------------------------- config
 #define CHANNEL_DWELL_MS   250
@@ -131,6 +131,11 @@ static uint8_t brightness = 90;
 static bool auditOn = false;      // maintain the AP table only while the audit is in use
 static bool stealthOn = false;      // stop advertising, passive scan, mute
 static bool bannerTeam = false;     // tint the message banner as a team alert
+static bool bannerAlert = false;    // a network-watch alert (evil twin / weakened)
+static char alertTitle[40] = "", alertLine[72] = "";
+// 2.4 GHz airspace: smoothed frame load and a live counter per channel (1..13).
+static float chanLoad[14] = {0};
+static volatile uint16_t chanPkts[14] = {0};
 static uint32_t bleDebugUntil = 0;  // when >now, dump every BLE advert over USB
 
 // Baseline watch: learn the devices present in a safe place, then alert on any
