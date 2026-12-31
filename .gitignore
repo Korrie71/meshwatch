@@ -9,3 +9,4 @@ firmware/.pio/
 backup/*.bin
 # scratch
 *.tmp
+firmware/sim/sim

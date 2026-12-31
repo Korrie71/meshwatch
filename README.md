@@ -9,6 +9,10 @@ StickS3 detector --BLE--> MeshCore radio --LoRa--> mesh        (standalone)
 StickS3 detector --BLE--> web app --BLE/USB--> MeshCore radio  (with the app)
 ```
 
+![The interface in motion](docs/demo.gif)
+
+![Home, radar, tracking, alert, chat and filters](docs/screens.png)
+
 ## Install
 
 **Hardware:** M5Stack StickS3 (ESP32-S3). A MeshCore companion radio (any
@@ -34,7 +38,7 @@ pio run -t upload
 ### Flash the prebuilt binary manually
 
 ```sh
-esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v2.4.1-8MB.bin
+esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v3.0.0-8MB.bin
 ```
 
 
@@ -103,25 +107,38 @@ The stick connects to a MeshCore companion radio over Bluetooth, taking the
 place of the phone app. The radio can only hold one Bluetooth connection, so
 disconnect the phone first.
 
-1. Hold B until SETTINGS, select Radio, press A and choose your radio.
-2. Set Radio PIN to the PIN the radio shows (default 123456 on radios without a screen).
-3. Hold B until MESSAGES. A opens a channel or contact, A again writes.
+1. From the home screen, hold B to open Messages, press A and pick your radio.
+2. Set the PIN the radio shows under Menu, Settings, Mesh radio, Radio PIN
+   (default 123456 on radios without a screen).
+3. In Messages, A opens a channel or contact and A again writes.
 
-Buttons: A selects, B moves to the next item, hold B goes to the next screen or
-back. While typing, A picks the character, hold A deletes, hold B scrolls fast.
-To change the preset messages, edit `CANNED` in `firmware/src/main.cpp`.
+### Buttons
 
-"Forward alerts to mesh" in SETTINGS sends detections of confidence 3+ to the
+| Button | Everywhere | Exceptions |
+|---|---|---|
+| **A** (front) | select | home, tracking: sound on/off |
+| **B** (side) | next item | home: menu. Chat: older messages |
+| **hold B** | back | home: messages. Typing: turn the wheel fast |
+| **hold A** | | typing: delete. Finder: silence. Summary: new sweep. Radio setting: forget |
+
+What the buttons do is shown for a moment when a screen opens. While you hold a
+button, a bar fills up to show what the hold will do. When an alert is showing, A
+opens it (tracking, chat or radar) and B dismisses it.
+
+To change the preset messages, edit `CANNED` in `firmware/src/ui.h`.
+
+"Forward alerts" in Settings, Mesh radio sends detections of confidence 3+ to the
 chosen channel, at most once per device per 10 minutes. It is off by default.
 
-On the DETECT screen, A mutes and B opens the MENU: "MeshCore messages" at the
-top opens the messenger, followed by a scrolling checklist of the detection
-categories starting with "Scan all". Unticked categories are
-not scanned for, and the choice is remembered across restarts.
+The home screen gives a verdict first ("All clear", "2 threats", "Following
+you") and lists what is around you, most important first. The menu has Messages,
+Radar, Signal finder, Sweep summary, Baseline watch, Scan filters and Settings.
+Categories switched off in Scan filters are not scanned for, and the choice is
+remembered across restarts.
 
 Blue-team features:
 
-- **Stealth** (SETTINGS): stops the stick's own BLE advertising, switches BLE
+- **Stealth** (Settings, Privacy and lock): stops the stick's own BLE advertising, switches BLE
   scanning to passive (no scan requests) and mutes, so the stick emits no
   detectable beacon. WiFi stays receive-only. A few name-based BLE detections
   weaken in this mode.
@@ -134,7 +151,7 @@ Blue-team features:
   impersonating your network (confidence 4); a client asking for it is a device
   that has the bait saved (confidence 3). Set it to a network you control and
   sweep for impostors in the field, or to a unique name that should exist
-  nowhere as a pure honeytoken. Toggle it on/off in SETTINGS. Note: near the real
+  nowhere as a pure honeytoken. Toggle it on/off in Settings, Sound and alerts. Note: near the real
   network of the same name it will match that AP, so it is a field tool.
 - **Team alerts**: an incoming mesh message starting with `[MW]` (what this
   firmware and the app send when forwarding) is shown as a red TEAM ALERT banner
@@ -143,13 +160,13 @@ Blue-team features:
   Tracker), every detection is stamped with latitude and longitude, and forwarded
   alerts carry coordinates. This also drives the GPS path of "Following you"
   detection.
-- **Auto-report to mesh** (SETTINGS): every 5 minutes, sends a one-line summary
+- **Report every 5 min** (Settings, Mesh radio): every 5 minutes, sends a one-line summary
   of what is in range (counts per threat category, plus position) to the forward
   channel, so a team or base station keeps a picture hands-free.
 - **Signal finder direction cue**: while tracking a device, the screen shows a
-  smoothed signal, a CLOSER / FARTHER triangle and a sparkline of recent signal,
+  smoothed signal, whether you are getting closer or farther, and a live graph,
   and ticks faster as you approach.
-- **Device lock** (SETTINGS): an optional 6-digit unlock code asked at boot. A
+- **Device lock** (Settings, Privacy and lock): an optional 6-digit unlock code asked at boot. A
   separate **duress wipe code** unlocks too but first erases the saved radio
   pairing and baseline. USB `lockoff` clears the lock so you can never be locked
   out permanently.
@@ -166,40 +183,55 @@ Other features:
   shows its signal strength with a peak marker and the speaker ticks faster as
   you get closer. WiFi devices are followed on their own channel.
 - **Clock** in the header, taken from the radio (time zone set in `setup()`).
-- **Screen off after** (SETTINGS): never / 15 / 60 / 300 s. Scanning continues;
+- **Screen off after** (Settings, Display): never, 15 s, 1 min or 5 min. Scanning continues;
   any button, alert or incoming message wakes it. The first press only wakes.
-- **Announce me on the mesh** (SETTINGS): sends a flood advert from the radio.
+- **Announce me** (Settings, Mesh radio): sends a flood advert from the radio.
 
 - **Radar** (MENU): a live sweep showing every in-range detection placed by
-  signal strength (distance from centre) and a stable per-device angle, coloured
-  by category; names the closest one.
+  signal strength (distance from centre), coloured by category; names the closest
+  one. The angle only keeps devices apart, it is not a direction.
 - **Sweep summary** (MENU): a one-screen verdict for the current sweep — how long
   you have scanned, how many devices and threats were seen, the worst one, a
   per-category tally, and whether anything is following you or arrived as a
-  convoy. Says **AREA CLEAN** when nothing threatening is around. Hold A to start
+  convoy. Says **Area clean** when nothing threatening is around. Hold A to start
   a fresh sweep.
 - **Silence a device**: in the Signal finder, hold A to permanently ignore a
   device (e.g. your own gear). Ignored devices never alert and are listed muted;
-  clear the list from Settings.
-- **Close-range alarm** (SETTINGS): when a threat comes within about -52 dBm,
+  clear the list in Settings, Sound and alerts.
+- **Close-range alarm** (Settings, Sound and alerts): when a threat comes within about -52 dBm,
   the alert switches to an urgent repeating tone.
-- **Boot splash**: a branded animated start-up screen (logo, wordmark, version);
-  tap a button to skip it.
-- **Battery icon**: the header shows a colour-coded battery (green / amber / red,
-  with a charge tick on USB power) instead of a bare percentage.
-- **Smooth motion**: the list highlight slides toward the selected row, the radar
-  sweep has a fading trail and its blips glide to new distances, a small green
-  "scanning" dot breathes in the header, and the screen fades in on wake. The UI
-  runs at ~30 fps while animating and idles slowly to save power.
+
+### How the interface is built
+
+- `firmware/src/ui.h`: screens, navigation and motion. All movement follows
+  elapsed time, so it looks the same at any frame rate. Lists keep the cursor on
+  the same device when the order changes.
+- `firmware/src/gfx.h`: a small anti-aliased renderer for the 240x135 screen.
+  Frames go out by DMA, so scanning continues while the display updates.
+- `firmware/src/mesh.cpp`: connecting and writing to the radio happen on their own
+  task, so the screen does not freeze while pairing.
+- `firmware/src/model.h`: the detection table and settings.
+- `firmware/tools/mkfont.py`: regenerates the font tables.
+
+On a StickS3 a frame takes 4 to 9 ms to draw and animations run at 45 to 60
+frames per second. After 30 s without a button press the rate drops to save power.
+
+The same interface code runs on a PC, which is the quickest way to try a change:
+
+```sh
+cd firmware/sim && make
+printf 'home\ndev 11 24 3 -58 Reolink-Cam\nwait 1000\nshot home\n' | ./sim   # writes home.ppm
+```
 
 Debugging over USB serial: `firmware/shot.py` presses buttons and saves
-screenshots; the firmware also prints pairing diagnostics as JSON lines.
+screenshots; the command `perf` prints frame statistics, and the firmware also
+prints pairing diagnostics as JSON lines.
 
 Build and flash:
 
 ```sh
 cd firmware
-../.venv/bin/pio run -t upload
+pio run -t upload
 ```
 
 Signatures live in `firmware/src/signatures.h`. The Flock set comes from the

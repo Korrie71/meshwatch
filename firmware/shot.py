@@ -17,7 +17,8 @@ def png(path, w, h, rgb):
 
 def main():
     prefix, steps = sys.argv[1], sys.argv[2:]
-    s = serial.Serial(glob.glob("/dev/cu.usbmodem*")[0], 115200, timeout=2)
+    port = (glob.glob("/dev/cu.usbmodem*") + glob.glob("/dev/ttyACM*"))[0]
+    s = serial.Serial(port, 115200, timeout=2)
     time.sleep(0.5)
     n = 0
     for step in steps:

@@ -8,9 +8,11 @@
 // It also connects to a MeshCore companion radio over BLE (see mesh.h) so
 // messages can be read and sent from the stick itself, with no phone.
 //
-//   Button A (front)  select / act        hold: backspace while typing
-//   Button B (side)   next                hold: next screen / back
-//   On the DETECT screen B opens the menu: MeshCore messages and what to scan for.
+//   Button A (front)  select / act        hold: delete while typing
+//   Button B (side)   next                hold: back
+//
+// This file is the scanner and the main loop. The interface is in ui.h, drawn
+// with gfx.h; shared state is in model.h; the radio link is in mesh.cpp.
 
 #include <Arduino.h>
 #include <M5Unified.h>
@@ -18,255 +20,13 @@
 #include <NimBLEDevice.h>
 #include "esp_wifi.h"
 #include <Preferences.h>
-#include "signatures.h"
-#include "mesh.h"
-
-#define FW_VERSION "2.4.1"
-
-// ------------------------------------------------------------------- config
-#define CHANNEL_DWELL_MS   250
-#define REDISCOVER_MS      60000   // silent this long = announced again
-#define ACTIVE_MS          60000   // "in range" window for the counters
-#define UPDATE_EMIT_MS     5000    // per-device update rate over BLE
-#define STATUS_EMIT_MS     10000
-#define RSSI_MIN           -95
-#define MAX_DEVS           96
-#define DEAUTH_WINDOW_MS   5000
-#define DEAUTH_THRESHOLD   20
-#define BANNER_MS          3500
-#define SCAN_ALL           ((1 << CAT_COUNT) - 1)
-#define FWD_COOLDOWN_MS     600000  // per device
-#define FWD_GAP_MS          20000   // between forwarded alerts (airtime)
-
-// 1/6/11 carry most traffic, so they get visited between every other channel.
-static const uint8_t HOP[] = {1, 6, 11, 2, 7, 12, 1, 6, 11, 3, 8, 13,
-                              1, 6, 11, 4, 9, 1, 6, 11, 5, 10};
-static const size_t HOP_COUNT = sizeof(HOP);
+#include "model.h"
 
 // App link (custom service so the app can tell us apart from a MeshCore radio)
 #define SVC_UUID "4d575400-7f3a-4c1e-9b2d-6a1f0c0de001"
 #define TX_UUID  "4d575401-7f3a-4c1e-9b2d-6a1f0c0de001"   // notify: JSON lines
 #define RX_UUID  "4d575402-7f3a-4c1e-9b2d-6a1f0c0de001"   // write: commands
-
-// -------------------------------------------------------------------- types
-struct Hit {
-  uint8_t cat, method, conf, ch;
-  int8_t  rssi;
-  uint8_t mac[6];
-  uint16_t fp;                 // identity fingerprint for MAC-rotation grouping
-  char    detail[48];
-};
-
-struct Dev {
-  bool     used;
-  uint8_t  cat, method, conf, ch;
-  uint8_t  mac[6];
-  int8_t   rssi, peak;
-  bool     persist, fwdPending, known, isNew, hasPos, ign, hadFirstPos, rotated;
-  float    lat, lon, firstLat, firstLon, movedM, rdrR;   // rdrR: eased radar radius
-  uint16_t id, minutes, fp;
-  uint32_t first, last, lastEmit, lastMinute, lastFwd, count;
-  char     detail[48];
-};
-
-static Dev devs[MAX_DEVS];
-static uint16_t nextId = 1;
-static QueueHandle_t hitQ;
-
-static bool muted = false;
-static uint16_t scanMask = SCAN_ALL;  // bit per Cat: what to scan for (needs >8 bits)
-// Canary SSID: a bait network name. If anything nearby beacons it (an evil twin
-// spoofing your network) or probes for it, raise a CAT_CANARY alert.
-static char canarySsid[33] = "";
-static bool canaryOn = false;
-static uint8_t curChannel = 1;
-static volatile uint32_t deauthCount = 0;
-static uint8_t deauthBssid[6];
-static volatile uint32_t bleSpamCount = 0;
-static uint8_t bleSpamMac[6];
-static volatile uint32_t beaconSpamCount = 0;   // random-MAC beacons per window
-static uint8_t beaconSpamMac[6];
-static volatile uint32_t lastDeauthMs = 0;      // for deauth-then-EAPOL correlation
-static volatile uint32_t eapolCount = 0;        // EAPOL key frames per window
-static uint8_t eapolBssid[6];
-
-// Karma / SSID-flood: a legitimate AP advertises one SSID; a Pineapple-style
-// rogue answers to many. Track distinct SSID hashes per BSSID in a small table.
-struct KarmaEntry { uint8_t bssid[6]; uint16_t hashes[KARMA_SSID_THRESHOLD + 2]; uint8_t count; uint32_t first; bool raised; };
-static KarmaEntry karma[16];
-
 static NimBLECharacteristic* txChr = nullptr;
-static volatile bool appConnected = false;
-static volatile bool wantList = false;
-static volatile bool wantClear = false;
-static volatile bool wantFakeFollow = false;
-static volatile bool wantFakeConvoy = false;
-static volatile bool wantCanary = false;
-static char canaryPending[33] = "";
-static volatile uint16_t appMtu = 23;
-
-static M5Canvas canvas(&M5.Display);
-static uint32_t bannerUntil = 0;
-static int bannerDev = -1;       // detection banner, or
-static int bannerConv = -1;      // incoming-message banner, or
-static int bannerConvoy = 0;     // convoy / team-tail banner (count of units)
-
-// Signal finder: the device being hunted is exempt from throttling so its
-// signal strength updates as fast as it transmits.
-static volatile bool finding = false;
-static uint8_t findMac[6];
-static int findIdx = -1;
-static uint16_t findId = 0;
-
-static uint16_t screenOffSecs = 0;   // 0 = never
-static bool asleep = false;
-static uint32_t lastInput = 0;
-static uint32_t sessionStart = 0;   // sweep window start: boot, or last clear
-
-static Preferences uiPrefs;
-static bool fwdOn = false;
-static uint8_t fwdCh = 0;
-static bool reportOn = false;   // periodic in-range summary to the mesh
-static uint8_t brightness = 90;
-static bool stealthOn = false;      // stop advertising, passive scan, mute
-static bool bannerTeam = false;     // tint the message banner as a team alert
-static uint32_t bleDebugUntil = 0;  // when >now, dump every BLE advert over USB
-
-// Baseline watch: learn the devices present in a safe place, then alert on any
-// device that was not part of that baseline. Useful for sweeping a room.
-enum { BL_OFF, BL_LEARNING, BL_ACTIVE };
-static uint8_t baselineState = BL_OFF;
-static uint16_t blHashes[192];
-static uint16_t blCount = 0;
-static uint32_t blLearnUntil = 0;
-#define BL_LEARN_MS 60000
-
-static uint16_t macHash(const uint8_t* mac) {
-  uint16_t h = 0x811c;
-  for (int i = 0; i < 6; i++) h = (h ^ mac[i]) * 0x0193;
-  return h ? h : 1;
-}
-static bool blKnown(uint16_t h) {
-  for (uint16_t i = 0; i < blCount; i++) if (blHashes[i] == h) return true;
-  return false;
-}
-static void blAdd(uint16_t h) {
-  if (blKnown(h) || blCount >= (sizeof(blHashes) / sizeof(blHashes[0]))) return;
-  blHashes[blCount++] = h;
-}
-
-// Ignore list: devices you have marked as yours, silenced permanently. Stored
-// as MAC hashes in flash.
-static uint16_t ignHashes[96];
-static uint16_t ignCount = 0;
-static bool ignored(uint16_t h) {
-  for (uint16_t i = 0; i < ignCount; i++) if (ignHashes[i] == h) return true;
-  return false;
-}
-static void ignToggle(uint16_t h) {
-  for (uint16_t i = 0; i < ignCount; i++) {
-    if (ignHashes[i] == h) {                       // remove
-      ignHashes[i] = ignHashes[--ignCount];
-      uiPrefs.putBytes("ign", ignHashes, ignCount * 2);
-      return;
-    }
-  }
-  if (ignCount < (sizeof(ignHashes) / sizeof(ignHashes[0]))) {
-    ignHashes[ignCount++] = h;
-    uiPrefs.putBytes("ign", ignHashes, ignCount * 2);
-  }
-}
-
-// Close-range alarm: a threat stronger than this gets an urgent repeating tone.
-static bool closeAlarm = false;
-#define CLOSE_RSSI -52
-
-// ------------------------------------------------------------------ helpers
-static bool isThreat(uint8_t cat) { return cat != CAT_BEACON && cat != CAT_TRACKER && cat != CAT_MESH; }
-
-// Great-circle distance in metres between two WGS84 points.
-static float distM(float la1, float lo1, float la2, float lo2) {
-  const float R = 6371000.0f, D = 0.017453293f;  // deg->rad
-  float dla = (la2 - la1) * D, dlo = (lo2 - lo1) * D;
-  float a = sinf(dla / 2) * sinf(dla / 2) +
-            cosf(la1 * D) * cosf(la2 * D) * sinf(dlo / 2) * sinf(dlo / 2);
-  return R * 2 * atan2f(sqrtf(a), sqrtf(1 - a));
-}
-
-// Categories whose continued co-presence (without GPS) suggests being followed:
-// wearable / body-worn surveillance that would normally pass by, not linger.
-static bool mobileCat(uint8_t c) { return c == CAT_TRACKER || c == CAT_AXON || c == CAT_GLASSES; }
-// Fixed infrastructure / noise that should never be called "following".
-static bool fixedCat(uint8_t c) {
-  return c == CAT_BEACON || c == CAT_MESH || c == CAT_FLOCK || c == CAT_CAMERA ||
-         c == CAT_RAVEN || c == CAT_CANARY;
-}
-// Decide whether a device has become a "following you" case.
-static bool isFollowing(const Dev& d) {
-  // Strongest signal: the radio has GPS and this device stayed in range while
-  // you actually travelled a real distance. Works for any non-fixed category.
-  if (!fixedCat(d.cat) && d.hadFirstPos && d.movedM >= FOLLOW_MOVE_M && d.minutes >= 2)
-    return true;
-  // Trackers keep their own (longer) time-only threshold.
-  if (d.cat == CAT_TRACKER) return d.minutes >= TRACKER_PERSIST_MINUTES;
-  // Other wearable surveillance: flagged on prolonged co-presence.
-  if (mobileCat(d.cat)) return d.minutes >= FOLLOW_MINUTES;
-  return false;
-}
-
-static uint16_t catColor(uint8_t cat) {
-  switch (cat) {
-    case CAT_FLOCK:   return 0xF9A6;  // red
-    case CAT_RAVEN:   return 0xFC60;  // orange
-    case CAT_AXON:    return 0xFE60;  // amber
-    case CAT_TRACKER: return 0xC39F;  // violet
-    case CAT_GLASSES: return 0x3E7F;  // cyan
-    case CAT_DEAUTH:  return 0xFAB6;  // pink
-    case CAT_MESH:    return 0x47E9;  // green
-    case CAT_ROGUE:   return 0xFD0F;  // yellow
-    case CAT_ATTACK:  return 0xF800;  // bright red
-    case CAT_SKIMMER: return 0xFD24;  // orange-red
-    case CAT_CAMERA:  return 0xFB2C;  // salmon
-    case CAT_DRONE:   return 0x5D1F;  // blue
-    case CAT_CANARY:  return 0xF81F;  // magenta
-    default:          return 0x8C71;  // grey
-  }
-}
-
-static const char* labelFor(uint8_t cat, uint8_t method) {
-  switch (cat) {
-    case CAT_FLOCK:
-      return (method == M_BLE_NAME || method == M_BLE_MFG) ? "Flock battery pack" : "Flock camera";
-    case CAT_RAVEN:   return "Raven gunshot sensor";
-    case CAT_AXON:    return "Axon body cam/Taser";
-    case CAT_GLASSES: return "Meta smart glasses";
-    case CAT_DEAUTH:  return "WiFi deauth flood";
-    case CAT_MESH:    return method == M_MESHTASTIC ? "Meshtastic radio" : "MeshCore radio";
-    case CAT_ROGUE:   return "Rogue AP (karma)";
-    case CAT_ATTACK:
-      return method == M_FLIPPER ? "Flipper Zero"
-           : method == M_BEACON_SPAM ? "WiFi beacon spam"
-           : method == M_HANDSHAKE ? "Handshake capture"
-           : method == M_PMKID ? "PMKID / EAPOL grab" : "BLE advert spam";
-    case CAT_SKIMMER: return "Card-skimmer BT module";
-    case CAT_CAMERA:  return "WiFi camera";
-    case CAT_DRONE:
-      return method == M_ODID_BLE ? "Drone (Remote ID, BLE)"
-           : method == M_DRONE_SSID ? "Drone (WiFi)" : "Drone (Remote ID)";
-    case CAT_CANARY:  return method == M_CANARY_AP ? "Canary: evil twin AP" : "Canary: someone probing";
-    case CAT_TRACKER:
-      switch (method) {
-        case M_FINDMY:   return "Find My tracker";
-        case M_TILE:     return "Tile tracker";
-        case M_SMARTTAG: return "Samsung SmartTag";
-        case M_CHIPOLO:  return "Chipolo tracker";
-        case M_TRACKER_NAME: return "Item tracker";
-        default:         return "Google FMD tracker";
-      }
-    default:
-      return method == M_EDDYSTONE ? "Eddystone beacon" : "iBeacon";
-  }
-}
 
 // Printable ASCII only, no JSON metacharacters.
 static void sanitize(char* dst, size_t cap, const uint8_t* src, size_t len) {
@@ -1059,14 +819,9 @@ static int allocDev() {
   return victim;
 }
 
-static uint32_t wakeFadeStart = 0;   // non-zero while the display fades back in
 static void wake() {
   lastInput = millis();
-  if (asleep) {
-    asleep = false;
-    M5.Display.setBrightness(0);
-    wakeFadeStart = millis();         // ramp brightness up over a few frames
-  }
+  asleep = false;                     // the backlight glides up in loop()
 }
 
 static void raise(int idx, bool persist) {
@@ -1176,1059 +931,16 @@ static void handleHit(const Hit& h) {
   }
 }
 
-// ----------------------------------------------------------------------- UI
-enum Screen : uint8_t { SCR_DETECT, SCR_MESH, SCR_THREAD, SCR_COMPOSE, SCR_TYPE, SCR_SETTINGS, SCR_PICK, SCR_SCAN, SCR_FIND, SCR_TRACK, SCR_BASELINE, SCR_RADAR, SCR_SUMMARY };
-static Screen screen = SCR_DETECT;
-static int sel = 0;                 // cursor in the current list
-static float hlY = -1;             // animated list-highlight Y (eased toward sel)
-static uint8_t hlScr = 255;        // screen the highlight belongs to
-static bool uiAnimating = false;   // true while the highlight is still sliding
-static int curConv = -1;
-static int scroll = 0;              // thread scroll, in lines
-static bool threadTop = false;
-
-// Preset messages, sent with one press.
-static const char* const CANNED[] = {
-  "[ type a message ]", "OK", "Yes", "No", "On my way", "Where are you?", "Call me",
-  "Need help", "All safe", "Camera spotted here",
-};
-static const int CANNED_COUNT = sizeof(CANNED) / sizeof(CANNED[0]);
-
-// Text entry. \x01 = accept, \x02 = cancel.
-static const char CHARS_TEXT[] = "\x01\x02 abcdefghijklmnopqrstuvwxyz0123456789.,?!'-:/@";
-static const char CHARS_PIN[]  = "0123456789\x01\x02";
-static char typed[MESH_TEXT_MAX + 1];
-static int typedLen = 0, charIdx = 0;
-enum { TYPE_MSG, TYPE_RADIO_PIN, TYPE_LOCK_PIN, TYPE_DURESS_PIN, TYPE_UNLOCK };
-static uint8_t typePurpose = TYPE_MSG;
-static bool typingPin = false;
-
-// Device lock: an optional unlock code. A separate duress code unlocks too but
-// first wipes the radio pairing and baseline. Off by default; a USB "lockoff"
-// command clears it, so the device can never be locked for good.
-static bool lockOn = false;
-static uint32_t lockPin = 0, duressPin = 0;
-static bool locked = false;
-
-#define COL_DIM   0x7BEF
-#define COL_FAINT 0x4208
-#define COL_OK    0x07E0
-#define COL_MINE  0x9FF3
-#define COL_BAD   0xF9A6
-#define COL_BRAND 0x3EF2   // MeshWatch green (#3ddc97)
-#define COL_AMBER 0xFE60
-
-static const char* meshStateText() {
-  switch (mesh::state()) {
-    case mesh::SEARCHING:
-      return mesh::hasRadio() ? "Searching for your radio" : "No radio chosen: see settings";
-    case mesh::CONNECTING:  return "Connecting to radio";
-    case mesh::PAIR_FAILED: return "Pairing failed: check the PIN";
-    case mesh::SYNCING:     return "Syncing with radio";
-    default:                return "";
-  }
-}
-
-static void drawHeader(const char* title) {
-  canvas.setFont(&fonts::Font0);
-  canvas.setTextDatum(top_left);
-  canvas.fillRect(0, 0, 240, 14, 0x18E3);
-  canvas.setTextColor(TFT_WHITE);
-  char t[22];
-  strlcpy(t, title, sizeof(t));
-  canvas.drawString(t, 4, 3);
-
-  // live-scan pulse: a small dot after the title that breathes while scanning,
-  // so even an idle screen reads as alive. Hidden in stealth (no active scan).
-  if (!stealthOn) {
-    int dx = 4 + canvas.textWidth(t) + 6;
-    if (dx < 128) {
-      float ph = (sinf(millis() / 420.0f) + 1) * 0.5f;    // 0..1
-      uint8_t g = 24 + (uint8_t)(ph * 38);                // ramp green channel
-      canvas.fillCircle(dx, 6, ph > 0.5f ? 2 : 1, (uint16_t)(g << 5));
-    }
-  }
-
-  mesh::State ms = mesh::state();
-  canvas.setTextColor(ms == mesh::READY ? COL_OK : ms == mesh::PAIR_FAILED ? COL_BAD : COL_DIM);
-  canvas.drawString(ms == mesh::READY ? "MESH" : ms == mesh::PAIR_FAILED ? "PIN?" : "mesh", 136, 3);
-  int unread = mesh::unreadTotal();
-  char buf[24];
-  if (unread) {
-    snprintf(buf, sizeof(buf), "%d", unread);
-    canvas.fillRoundRect(163, 2, 6 * strlen(buf) + 6, 10, 3, COL_BAD);
-    canvas.setTextColor(TFT_BLACK);
-    canvas.drawString(buf, 166, 3);
-  }
-  uint32_t e = mesh::epoch();
-  if (muted) {
-    canvas.setTextColor(COL_BAD);
-    canvas.drawString("MUTE", 186, 3);
-  } else if (e) {
-    time_t t = e;
-    struct tm tm;
-    localtime_r(&t, &tm);
-    snprintf(buf, sizeof(buf), "%02d:%02d", tm.tm_hour, tm.tm_min);
-    canvas.setTextColor(COL_DIM);
-    canvas.drawString(buf, 177, 3);
-  }
-  // battery icon, coloured by level (green / amber / red), filled proportionally
-  int bl = constrain((int)M5.Power.getBatteryLevel(), 0, 100);
-  bool charging = M5.Power.isCharging();
-  uint16_t bc = charging ? COL_OK : bl > 50 ? COL_OK : bl > 20 ? COL_AMBER : COL_BAD;
-  const int bx = 219, by = 3, bw = 17, bh = 9;
-  canvas.drawRect(bx, by, bw, bh, COL_DIM);
-  canvas.fillRect(bx + bw, by + 2, 2, bh - 4, COL_DIM);       // positive nub
-  int fw = (bw - 2) * bl / 100;
-  if (fw > 0) canvas.fillRect(bx + 1, by + 1, fw, bh - 2, bc);
-  if (charging) {                                             // small charge tick
-    canvas.setTextColor(TFT_BLACK);
-    canvas.drawString("+", bx + 6, by + 1);
-  }
-}
-
-static void drawHint(const char* hint) {
-  canvas.setFont(&fonts::Font0);
-  canvas.setTextColor(COL_FAINT);
-  canvas.drawFastHLine(0, 123, 240, 0x2104);
-  canvas.drawString(hint, 4, 126);
-}
-
-static void drawBanner() {
-  canvas.setTextDatum(middle_center);
-  char line[48];
-  if (bannerConvoy > 0) {
-    canvas.fillScreen(0xC800);                        // deep red
-    canvas.setTextColor(TFT_WHITE);
-    canvas.setFont(&fonts::FreeSansBold12pt7b);
-    canvas.drawString("CONVOY", 120, 28);
-    canvas.setFont(&fonts::FreeSansBold9pt7b);
-    canvas.drawString("possible team tail", 120, 52);
-    canvas.setFont(&fonts::FreeSans9pt7b);
-    snprintf(line, sizeof(line), "%d units shadowing you", bannerConvoy);
-    canvas.drawString(line, 120, 78);
-    canvas.setFont(&fonts::Font0);
-    canvas.drawString("open Radar to see them", 120, 104);
-    canvas.setTextDatum(top_left);
-    return;
-  }
-  if (bannerConv >= 0) {
-    const mesh::Conv& c = mesh::conv(bannerConv);
-    const mesh::Msg* m = mesh::message(bannerConv, 0);
-    canvas.fillScreen(bannerTeam ? 0x9800 : 0x0397);
-    canvas.setTextColor(TFT_WHITE);
-    canvas.setFont(&fonts::FreeSansBold9pt7b);
-    if (bannerTeam) canvas.drawString("TEAM ALERT", 120, 12);
-    snprintf(line, sizeof(line), "%s%s", c.channel ? "# " : "", c.name);
-    canvas.drawString(line, 120, 26);
-    canvas.setFont(&fonts::Font0);
-    if (m) {
-      for (int l = 0; l < 4 && (int)strlen(m->text) > l * 36; l++) {
-        strlcpy(line, m->text + l * 36, 37);
-        canvas.drawString(line, 120, 58 + l * 13);
-      }
-    }
-  } else {
-    const Dev& d = devs[bannerDev];
-    canvas.fillScreen(catColor(d.cat));
-    canvas.setTextColor(TFT_BLACK);
-    canvas.setFont(&fonts::FreeSansBold12pt7b);
-    canvas.drawString(d.persist ? "FOLLOWING YOU" : labelFor(d.cat, d.method), 120, 36);
-    canvas.setFont(&fonts::FreeSansBold9pt7b);
-    if (d.persist) canvas.drawString(labelFor(d.cat, d.method), 120, 58);
-    else if (d.isNew) canvas.drawString("NEW IN AREA", 120, 58);
-    canvas.setFont(&fonts::FreeSans9pt7b);
-    snprintf(line, sizeof(line), "%d dBm   conf %u/4", d.rssi, d.conf);
-    canvas.drawString(line, 120, 78);
-    canvas.setFont(&fonts::Font0);
-    char fb[48];
-    const char* det = d.detail;
-    if (d.persist) {
-      if (d.hadFirstPos && d.movedM >= FOLLOW_MOVE_M)
-        snprintf(fb, sizeof(fb), "stayed ~%dm as you moved, %um", (int)d.movedM, d.minutes);
-      else
-        snprintf(fb, sizeof(fb), "in range %u separate minutes", d.minutes);
-      det = fb;
-    }
-    if (det[0]) canvas.drawString(det, 120, 104);
-    snprintf(line, sizeof(line), "%02x:%02x:%02x:%02x:%02x:%02x  %s", d.mac[0], d.mac[1], d.mac[2],
-             d.mac[3], d.mac[4], d.mac[5], METHOD_KEY[d.method]);
-    canvas.drawString(line, 120, 120);
-  }
-  canvas.setTextDatum(top_left);
-}
-
-static void drawDetect() {
-  uint32_t now = millis();
-  char buf[40];
-  int on = 0;
-  for (int c = 0; c < CAT_COUNT; c++) on += (scanMask >> c) & 1;
-  if (scanMask == SCAN_ALL) snprintf(buf, sizeof(buf), "DETECT all ch%u", curChannel);
-  else snprintf(buf, sizeof(buf), "DETECT %d of %d ch%u", on, (int)CAT_COUNT, curChannel);
-  drawHeader(buf);
-
-  // counters: devices in range per category
-  static const uint8_t cats[] = {CAT_FLOCK, CAT_AXON, CAT_RAVEN, CAT_TRACKER, CAT_GLASSES, CAT_BEACON};
-  for (int c = 0; c < 6; c++) {
-    int n = activeCount(cats[c]);
-    int x = c * 40;
-    bool scanned = scanMask & (1 << cats[c]);
-    canvas.setTextColor(n ? catColor(cats[c]) : COL_FAINT);
-    canvas.setFont(&fonts::FreeSansBold9pt7b);
-    if (scanned) snprintf(buf, sizeof(buf), "%d", n);
-    else strcpy(buf, "-");
-    canvas.drawCentreString(buf, x + 20, 18);
-    canvas.setFont(&fonts::Font0);
-    canvas.drawCentreString(CAT_SHORT[cats[c]], x + 20, 36);
-  }
-  canvas.drawFastHLine(0, 47, 240, 0x2104);
-
-  // most recent detections
-  bool shown[MAX_DEVS] = {};
-  int y = 51;
-  for (int row = 0; row < 7; row++) {
-    int best = -1;
-    for (int i = 0; i < MAX_DEVS; i++) {
-      const Dev& d = devs[i];
-      if (!d.used || shown[i]) continue;
-      if (best < 0 || (int32_t)(d.last - devs[best].last) > 0) best = i;
-    }
-    if (best < 0) break;
-    shown[best] = true;
-    const Dev& d = devs[best];
-    bool live = now - d.last < ACTIVE_MS;
-    uint16_t col = live ? catColor(d.cat) : COL_FAINT;
-    canvas.fillRect(0, y, 3, 10, col);
-    canvas.setTextColor(col);
-    canvas.drawString(CAT_SHORT[d.cat], 6, y + 1);
-    canvas.setTextColor(live ? TFT_WHITE : COL_DIM);
-    char text[24];
-    if (d.detail[0]) strlcpy(text, d.detail, sizeof(text));
-    else snprintf(text, sizeof(text), "%02x:%02x:%02x:%02x:%02x:%02x", d.mac[0], d.mac[1],
-                  d.mac[2], d.mac[3], d.mac[4], d.mac[5]);
-    canvas.drawString(text, 46, y + 1);
-    uint32_t age = (now - d.last) / 1000;
-    if (age < 100) snprintf(buf, sizeof(buf), "%d %c%u %2lus", d.rssi, d.persist ? '!' : 'c',
-                            d.conf, (unsigned long)age);
-    else snprintf(buf, sizeof(buf), "%d %c%u %2lum", d.rssi, d.persist ? '!' : 'c', d.conf,
-                  (unsigned long)(age / 60));
-    canvas.drawRightString(buf, 238, y + 1);
-    y += 12;
-  }
-  if (y == 51) {
-    canvas.setTextColor(COL_FAINT);
-    canvas.drawCentreString(scanMask ? "nothing detected" : "scanning is off: press B", 120, 78);
-    canvas.drawCentreString("A mute   B menu   hold B: messages", 120, 118);
-  }
-}
-
-// Draws a scrolling list of n rows; row(i, buf, &right, &color) fills the text.
-// The selection highlight is a bar that eases toward the cursor row, so moving
-// the cursor slides smoothly instead of jumping.
-template <typename F>
-static void drawRows(int n, int top, int rows, F row) {
-  int first = sel - rows / 2;
-  if (first > n - rows) first = n - rows;
-  if (first < 0) first = 0;
-
-  // animate the highlight toward the selected row's position
-  if (n > 0) {
-    float targetY = top + (sel - first) * 13 - 2;
-    if (hlScr != screen) { hlY = targetY; hlScr = screen; }   // snap on screen change
-    hlY += (targetY - hlY) * 0.4f;
-    if (fabsf(targetY - hlY) < 0.5f) hlY = targetY;
-    uiAnimating = fabsf(targetY - hlY) > 0.5f;
-    canvas.fillRect(0, (int)(hlY + 0.5f), 240, 13, 0x2145);     // highlight bar
-    canvas.fillRect(0, (int)(hlY + 0.5f), 2, 13, COL_BRAND);    // left accent
-  }
-
-  for (int r = 0; r < rows && first + r < n; r++) {
-    int i = first + r, y = top + r * 13;
-    char left[44] = "", right[24] = "";
-    uint16_t col = TFT_WHITE;
-    row(i, left, right, &col);
-    canvas.setTextColor(col);
-    canvas.drawString(left, 6, y);
-    canvas.drawRightString(right, 236, y);
-  }
-}
-
-static void drawMesh() {
-  drawHeader("MESSAGES");
-  int ord[MESH_MAX_CONVS];
-  int n = mesh::order(ord);
-  if (sel >= n) sel = n ? n - 1 : 0;
-  int top = 19, rows = 8;
-  if (mesh::state() != mesh::READY) {
-    canvas.setTextColor(mesh::state() == mesh::PAIR_FAILED ? COL_BAD : COL_DIM);
-    canvas.drawString(meshStateText(), 6, 19);
-    top = 33;
-    rows = 7;
-  }
-  drawRows(n, top, rows, [&](int i, char* left, char* right, uint16_t* col) {
-    const mesh::Conv& c = mesh::conv(ord[i]);
-    snprintf(left, 36, "%c %s", c.channel ? '#' : '@', c.name);
-    if (c.unread) { snprintf(right, 16, "%u new", c.unread); *col = COL_MINE; }
-  });
-  if (!n && mesh::state() == mesh::READY) {
-    canvas.setTextColor(COL_FAINT);
-    canvas.drawCentreString("no channels or contacts on the radio", 120, 60);
-  }
-  drawHint("A open   B next   hold B: settings");
-}
-
-static void drawThread() {
-  const mesh::Conv& c = mesh::conv(curConv);
-  char title[28];
-  snprintf(title, sizeof(title), "%c %s", c.channel ? '#' : '@', c.name);
-  drawHeader(title);
-  mesh::markRead(curConv);
-
-  const int per = 38;
-  int skip = scroll, y = 111;
-  threadTop = false;
-  for (int n = 0; y >= 17; n++) {
-    const mesh::Msg* m = mesh::message(curConv, n);
-    if (!m) { threadTop = true; break; }
-    int len = strlen(m->text);
-    int lines = len ? (len + per - 1) / per : 1;
-    bool mine = m->state != mesh::MS_IN;
-    for (int l = lines - 1; l >= 0 && y >= 17; l--) {
-      if (skip > 0) { skip--; continue; }
-      char buf[per + 1];
-      strlcpy(buf, m->text + l * per, sizeof(buf));
-      canvas.setTextColor(m->state == mesh::MS_FAILED ? COL_BAD : mine ? COL_MINE : TFT_WHITE);
-      canvas.drawString(buf, 10, y);
-      if (l == 0 && mine) {
-        const char* mark = m->state == mesh::MS_QUEUED ? "." : m->state == mesh::MS_SENT ? ">"
-                         : m->state == mesh::MS_DELIVERED ? "*" : "!";
-        canvas.drawString(mark, 2, y);
-      }
-      y -= 11;
-    }
-  }
-  if (y == 111 && !scroll) {
-    canvas.setTextColor(COL_FAINT);
-    canvas.drawCentreString("no messages yet", 120, 60);
-  }
-  drawHint(mesh::state() == mesh::READY ? "A write   B older   hold B: back"
-                                        : "radio offline   B older   hold B: back");
-}
-
-static void drawCompose() {
-  char title[28];
-  snprintf(title, sizeof(title), "TO %s", mesh::conv(curConv).name);
-  drawHeader(title);
-  drawRows(CANNED_COUNT, 19, 8, [&](int i, char* left, char*, uint16_t* col) {
-    strlcpy(left, CANNED[i], 40);
-    if (i == 0) *col = COL_MINE;
-  });
-  drawHint("A send   B next   hold B: back");
-}
-
-static void drawType() {
-  const char* set = typingPin ? CHARS_PIN : CHARS_TEXT;
-  int n = strlen(set);
-  const char* title = typePurpose == TYPE_MSG ? "WRITE"
-                    : typePurpose == TYPE_RADIO_PIN ? "RADIO PIN"
-                    : typePurpose == TYPE_LOCK_PIN ? "SET UNLOCK CODE"
-                    : typePurpose == TYPE_DURESS_PIN ? "SET DURESS CODE"
-                    : "ENTER CODE TO UNLOCK";
-  drawHeader(title);
-
-  // text so far, last three lines
-  const int per = 38;
-  int lines = typedLen / per + 1;
-  int first = lines > 3 ? lines - 3 : 0;
-  canvas.setTextColor(TFT_WHITE);
-  for (int l = first; l < lines; l++) {
-    char buf[per + 2];
-    strlcpy(buf, typed + l * per, per + 1);
-    if (l == lines - 1) strlcat(buf, "_", sizeof(buf));
-    canvas.drawString(buf, 6, 20 + (l - first) * 11);
-  }
-
-  // character strip
-  for (int off = -3; off <= 3; off++) {
-    char ch = set[((charIdx + off) % n + n) % n];
-    const char* label;
-    char one[2] = {ch, 0};
-    if (ch == '\x01') label = typingPin ? "SAVE" : "SEND";
-    else if (ch == '\x02') label = "ESC";
-    else if (ch == ' ') label = "SPC";
-    else label = one;
-    int x = 120 + off * 26;
-    if (off == 0) {
-      canvas.fillRoundRect(96, 62, 48, 44, 5, 0x2145);
-      canvas.drawRoundRect(96, 62, 48, 44, 5, COL_OK);
-      canvas.setTextColor(TFT_WHITE);
-      canvas.setFont(strlen(label) > 1 ? &fonts::FreeSansBold9pt7b : &fonts::FreeSansBold18pt7b);
-      canvas.setTextDatum(middle_center);
-      canvas.drawString(label, 120, 84);
-      canvas.setTextDatum(top_left);
-      canvas.setFont(&fonts::Font0);
-    } else {
-      x += off < 0 ? -12 : 12;
-      canvas.setTextColor(COL_DIM);
-      canvas.drawCentreString(label, x, 80);
-    }
-  }
-  drawHint("A pick, hold: del   B next, hold: fast");
-}
-
-#define SETTING_COUNT 15
-static void drawSettings() {
-  drawHeader("SETTINGS");
-  drawRows(SETTING_COUNT, 19, 8, [&](int i, char* left, char* right, uint16_t* col) {
-    switch (i) {
-      case 0:
-        strlcpy(left, "Radio", 40);
-        if (mesh::state() == mesh::READY || mesh::state() == mesh::SYNCING)
-          strlcpy(right, mesh::radioName()[0] ? mesh::radioName() : "connected", 16);
-        else if (!mesh::hasRadio()) strlcpy(right, "choose", 16);
-        else snprintf(right, 24, "%s %.12s", mesh::state() == mesh::PAIR_FAILED ? "bad PIN" : "search",
-                      mesh::savedName());
-        break;
-      case 1:
-        strlcpy(left, "Radio PIN", 40);
-        snprintf(right, 16, "%06lu", (unsigned long)mesh::pin());
-        break;
-      case 2:
-        strlcpy(left, "Forward alerts to mesh", 40);
-        strlcpy(right, fwdOn ? "on" : "off", 16);
-        if (fwdOn) *col = COL_MINE;
-        break;
-      case 3: {
-        strlcpy(left, "Forward to channel", 40);
-        snprintf(right, 16, "#%u", fwdCh);
-        for (int k = 0; k < MESH_MAX_CONVS; k++) {
-          const mesh::Conv& c = mesh::conv(k);
-          if (c.used && c.channel && c.chIdx == fwdCh) snprintf(right, 16, "#%s", c.name);
-        }
-        break;
-      }
-      case 4: {
-        strlcpy(left, "Announce me on the mesh", 40);
-        mesh::Announce an = mesh::announceState();
-        strlcpy(right, an == mesh::AN_SENDING ? "sending" : an == mesh::AN_SENT ? "sent"
-                     : an == mesh::AN_FAILED ? "failed" : "press A", 16);
-        if (an == mesh::AN_SENT) *col = COL_MINE;
-        if (an == mesh::AN_FAILED) *col = COL_BAD;
-        break;
-      }
-      case 5:
-        strlcpy(left, "Sound", 40);
-        strlcpy(right, muted ? "muted" : "on", 16);
-        break;
-      case 6:
-        strlcpy(left, "Brightness", 40);
-        snprintf(right, 16, "%u", brightness);
-        break;
-      case 7:
-        strlcpy(left, "Screen off after", 40);
-        if (screenOffSecs) snprintf(right, 16, "%u s", screenOffSecs);
-        else strlcpy(right, "never", 16);
-        break;
-      case 8:
-        strlcpy(left, "Stealth (no RF beacon)", 40);
-        strlcpy(right, stealthOn ? "on" : "off", 16);
-        if (stealthOn) *col = COL_OK;
-        break;
-      case 9:
-        strlcpy(left, "Device lock", 40);
-        strlcpy(right, lockOn ? "on" : "set code", 16);
-        if (lockOn) *col = COL_OK;
-        break;
-      case 10:
-        strlcpy(left, "Duress wipe code", 40);
-        strlcpy(right, duressPin ? "set" : "off", 16);
-        if (duressPin) *col = COL_MINE;
-        break;
-      case 11:
-        strlcpy(left, "Auto-report to mesh (5m)", 40);
-        strlcpy(right, reportOn ? "on" : "off", 16);
-        if (reportOn) *col = COL_MINE;
-        break;
-      case 12:
-        strlcpy(left, "Close-range alarm", 40);
-        strlcpy(right, closeAlarm ? "on" : "off", 16);
-        if (closeAlarm) *col = COL_MINE;
-        break;
-      case 13:
-        strlcpy(left, "Silenced devices", 40);
-        snprintf(right, 16, ignCount ? "%u - clear" : "none", ignCount);
-        break;
-      case 14:
-        strlcpy(left, "Canary SSID", 40);
-        if (!canarySsid[0]) strlcpy(right, "set in app", 16);
-        else { strlcpy(right, canaryOn ? canarySsid : "off", 16); }
-        if (canaryOn && canarySsid[0]) *col = COL_MINE;
-        break;
-    }
-  });
-  drawHint(sel == 0 ? "A choose radio   hold A: forget" : "A change   B next   hold B: detect");
-}
-
-static const char* const SCAN_NAME[CAT_COUNT] = {
-  "Flock cameras", "Raven gunshot sensors", "Axon body cams / Tasers", "Trackers (AirTag, Tile...)",
-  "Smart glasses", "WiFi deauth attacks", "Beacons (iBeacon...)", "MeshCore radios nearby",
-  "Rogue access points", "Attack tools (Flipper...)", "Card skimmers (HC-05...)",
-  "WiFi cameras (Ring/Wyze...)", "Drones (Remote ID)", "Canary SSID (your bait name)",
-};
-
-// The apps come first, then "Scan all", then the categories.
-#define MENU_APPS 5
-#define MENU_ROWS (CAT_COUNT + 1 + MENU_APPS)
-static void drawScan() {
-  drawHeader("MENU");
-  drawRows(MENU_ROWS, 19, 8, [&](int i, char* left, char* right, uint16_t* col) {
-    if (i == 0) {
-      strlcpy(left, " >  MeshCore messages", 40);
-      int unread = mesh::unreadTotal();
-      if (unread) snprintf(right, 16, "%d new", unread);
-      else strlcpy(right, mesh::state() == mesh::READY ? "online" : "offline", 16);
-      *col = COL_OK;
-      return;
-    }
-    if (i == 1) {
-      strlcpy(left, " >  Signal finder", 40);
-      int n = 0;
-      for (auto& d : devs) n += d.used;
-      snprintf(right, 16, "%d found", n);
-      *col = COL_OK;
-      return;
-    }
-    if (i == 2) {
-      strlcpy(left, " >  Baseline watch", 40);
-      strlcpy(right, baselineState == BL_ACTIVE ? "active" : baselineState == BL_LEARNING ? "learning" : "off", 16);
-      if (baselineState != BL_OFF) *col = COL_MINE;
-      return;
-    }
-    if (i == 3) {
-      strlcpy(left, " >  Radar", 40);
-      int n = 0;
-      for (auto& d : devs) if (d.used && millis() - d.last < ACTIVE_MS) n++;
-      snprintf(right, 16, "%d live", n);
-      *col = COL_OK;
-      return;
-    }
-    if (i == 4) {
-      strlcpy(left, " >  Sweep summary", 40);
-      int t = 0;
-      for (auto& d : devs) if (d.used && isThreat(d.cat) && d.conf >= CONF_ALERT) t++;
-      if (t) { snprintf(right, 16, "%d threats", t); *col = COL_BAD; }
-      else   { strlcpy(right, "clean", 16); *col = COL_OK; }
-      return;
-    }
-    int cat = i - MENU_APPS - 1;
-    bool on = cat < 0 ? scanMask == SCAN_ALL : scanMask & (1 << cat);
-    snprintf(left, 40, "[%c] %s", on ? 'x' : ' ', cat < 0 ? "Scan all" : SCAN_NAME[cat]);
-    if (!on) *col = COL_DIM;
-    else if (cat >= 0) *col = catColor(cat);
-  });
-  drawHint(sel < MENU_APPS ? "A open   B next   hold B: back"
-                           : "A on/off   B next   hold B: back");
-}
-
-// Signal finder: pick a detected device, then walk around watching its signal.
-static int findList(int* out) {
-  int n = 0;
-  bool taken[MAX_DEVS] = {};
-  for (;;) {
-    int best = -1;
-    for (int i = 0; i < MAX_DEVS; i++) {
-      if (!devs[i].used || taken[i]) continue;
-      if (best < 0 || (int32_t)(devs[i].last - devs[best].last) > 0) best = i;
-    }
-    if (best < 0) break;
-    taken[best] = true;
-    out[n++] = best;
-  }
-  return n;
-}
-
-static void drawFind() {
-  drawHeader("SIGNAL FINDER");
-  int list[MAX_DEVS];
-  int n = findList(list);
-  if (sel >= n) sel = n ? n - 1 : 0;
-  drawRows(n, 19, 8, [&](int i, char* left, char* right, uint16_t* col) {
-    const Dev& d = devs[list[i]];
-    if (d.detail[0]) snprintf(left, 36, "%-6s %s", CAT_SHORT[d.cat], d.detail);
-    else snprintf(left, 36, "%-6s %02x:%02x:%02x:%02x:%02x:%02x", CAT_SHORT[d.cat], d.mac[0], d.mac[1],
-                  d.mac[2], d.mac[3], d.mac[4], d.mac[5]);
-    left[30] = '\0';
-    snprintf(right, 16, d.ign ? "mute %d" : "%d", d.rssi);
-    *col = d.ign ? COL_FAINT : (millis() - d.last < ACTIVE_MS ? catColor(d.cat) : COL_DIM);
-  });
-  if (!n) {
-    canvas.setTextColor(COL_FAINT);
-    canvas.drawCentreString("nothing detected yet", 120, 60);
-  }
-  drawHint("A track  B next  hold A: silence  hold B: back");
-}
-
-static bool findValid() {
-  return findIdx >= 0 && devs[findIdx].used && devs[findIdx].id == findId;
-}
-
-static void drawTrack() {
-  drawHeader("TRACKING");
-  if (!findValid()) {
-    canvas.setTextColor(COL_BAD);
-    canvas.drawCentreString("device no longer in the list", 120, 60);
-    drawHint("hold B: back");
-    return;
-  }
-  const Dev& d = devs[findIdx];
-  uint32_t age = millis() - d.last;
-  bool live = age < 4000;
-  uint16_t col = live ? catColor(d.cat) : COL_FAINT;
-  char buf[48];
-
-  canvas.setTextColor(col);
-  canvas.drawString(labelFor(d.cat, d.method), 6, 19);
-  canvas.setTextColor(COL_DIM);
-  snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x", d.mac[0], d.mac[1], d.mac[2], d.mac[3],
-           d.mac[4], d.mac[5]);
-  canvas.drawRightString(buf, 236, 19);
-  if (d.detail[0]) {
-    strlcpy(buf, d.detail, 39);
-    canvas.drawString(buf, 6, 31);
-  }
-
-  // Smoothed signal and short history for a direction cue. Reset on new target.
-  static uint16_t histId = 0;
-  static float smooth = -100, prevSmooth = -100;
-  static int8_t hist[60];
-  static uint8_t histN = 0, histHead = 0;
-  static uint32_t lastSample = 0;
-  if (histId != d.id) {
-    histId = d.id; smooth = prevSmooth = d.rssi; histN = histHead = 0;
-  }
-  uint32_t now = millis();
-  if (live && now - lastSample > 150) {
-    lastSample = now;
-    prevSmooth = smooth;
-    smooth += (d.rssi - smooth) * 0.35f;              // exponential smoothing
-    hist[histHead] = (int8_t)smooth;
-    histHead = (histHead + 1) % 60;
-    if (histN < 60) histN++;
-  }
-  float trend = smooth - prevSmooth;                  // >0 getting closer
-
-  canvas.setFont(&fonts::FreeSansBold24pt7b);
-  canvas.setTextColor(live ? TFT_WHITE : COL_FAINT);
-  snprintf(buf, sizeof(buf), "%d", d.rssi);
-  canvas.drawRightString(buf, 132, 44);
-  canvas.setFont(&fonts::Font0);
-  canvas.setTextColor(COL_DIM);
-  canvas.drawString("dBm", 136, 58);
-  if (live) snprintf(buf, sizeof(buf), "peak %d", d.peak);
-  else snprintf(buf, sizeof(buf), "lost %lus", (unsigned long)(age / 1000));
-  canvas.drawString(buf, 136, 44);
-
-  // direction cue
-  if (live) {
-    const char* word = trend > 0.6f ? "CLOSER" : trend < -0.6f ? "FARTHER" : "steady";
-    uint16_t tc = trend > 0.6f ? COL_OK : trend < -0.6f ? COL_BAD : COL_DIM;
-    int ax = 180, ay = 44;                            // direction triangle
-    if (trend > 0.6f) canvas.fillTriangle(ax, ay - 7, ax - 6, ay + 5, ax + 6, ay + 5, tc);
-    else if (trend < -0.6f) canvas.fillTriangle(ax, ay + 7, ax - 6, ay - 5, ax + 6, ay - 5, tc);
-    else canvas.fillRect(ax - 6, ay - 2, 12, 4, tc);
-    canvas.setFont(&fonts::Font0);
-    canvas.setTextColor(tc);
-    canvas.drawCentreString(word, ax, ay + 10);
-  }
-
-  // sparkline of smoothed history
-  canvas.setFont(&fonts::Font0);
-  for (uint8_t i = 1; i < histN; i++) {
-    int a = hist[(histHead - histN + i - 1 + 120) % 60];
-    int b = hist[(histHead - histN + i + 120) % 60];
-    int x0 = 6 + (i - 1) * 228 / 59, x1 = 6 + i * 228 / 59;
-    int y0 = 90 - constrain((a + 95) * 20 / 60, 0, 20);
-    int y1 = 90 - constrain((b + 95) * 20 / 60, 0, 20);
-    canvas.drawLine(x0, y0, x1, y1, col);
-  }
-
-  // strength bar, -95 dBm (empty) to -35 dBm (full)
-  int w = constrain((d.rssi + 95) * 228 / 60, 0, 228);
-  canvas.drawRect(5, 96, 230, 16, 0x2104);
-  canvas.fillRect(6, 97, w, 14, col);
-  int pk = constrain((d.peak + 95) * 228 / 60, 0, 227);
-  canvas.drawFastVLine(6 + pk, 94, 20, TFT_WHITE);
-  drawHint(d.ch ? "locked to WiFi ch   hold B: back" : "A mute   hold B: back");
-}
-
-// row 0 = scan all, rows 1.. = categories
-static void toggleScan(int row) {
-  if (row == 0) scanMask = scanMask == SCAN_ALL ? 0 : SCAN_ALL;
-  else scanMask ^= 1 << (row - 1);
-  uiPrefs.putUShort("scan3", scanMask);
-  uiPrefs.putUChar("scancnt", CAT_COUNT);
-  // drop what is no longer being scanned for
-  for (int i = 0; i < MAX_DEVS; i++) {
-    if (!devs[i].used || (scanMask & (1 << devs[i].cat))) continue;
-    devs[i].used = false;
-    if (bannerDev == i) bannerDev = -1;
-  }
-}
-
-static void drawBaseline() {
-  drawHeader("BASELINE WATCH");
-  canvas.setFont(&fonts::Font0);
-  char buf[48];
-  if (baselineState == BL_LEARNING) {
-    uint32_t left = blLearnUntil > millis() ? (blLearnUntil - millis()) / 1000 : 0;
-    canvas.setTextColor(COL_MINE);
-    canvas.drawString("Learning this area...", 6, 24);
-    snprintf(buf, sizeof(buf), "%u devices logged, %lus left", blCount, (unsigned long)left);
-    canvas.setTextColor(COL_DIM);
-    canvas.drawString(buf, 6, 40);
-    canvas.drawString("Hold still and let nearby devices be", 6, 62);
-    canvas.drawString("seen. They become the 'known' set.", 6, 74);
-    drawHint("A finish now   hold B: back");
-  } else if (baselineState == BL_ACTIVE) {
-    canvas.setTextColor(COL_OK);
-    canvas.drawString("Watching for new devices", 6, 24);
-    snprintf(buf, sizeof(buf), "%u known devices in the baseline", blCount);
-    canvas.setTextColor(COL_DIM);
-    canvas.drawString(buf, 6, 40);
-    canvas.drawString("Anything not in the baseline raises", 6, 62);
-    canvas.drawString("an alert, whatever its type.", 6, 74);
-    drawHint("A clear baseline   hold B: back");
-  } else {
-    canvas.setTextColor(TFT_WHITE);
-    canvas.drawString("Learn the devices around you now,", 6, 24);
-    canvas.drawString("then get alerted on anything new.", 6, 36);
-    canvas.setTextColor(COL_DIM);
-    canvas.drawString("Do this somewhere you trust, so the", 6, 58);
-    canvas.drawString("baseline is clean.", 6, 70);
-    drawHint("A learn this area (60s)   hold B: back");
-  }
-}
-
-// Radar: active detections placed by signal strength (radius) and a stable
-// per-MAC angle, coloured by category. A sweep line animates.
-static void drawRadar() {
-  drawHeader("RADAR");
-  const int cx = 120, cy = 72, R = 52;
-  uint32_t now = millis();
-  for (int r = R; r > 0; r -= R / 3) canvas.drawCircle(cx, cy, r, 0x18E3);
-  canvas.drawFastHLine(cx - R, cy, 2 * R, 0x18E3);
-  canvas.drawFastVLine(cx, cy - R, 2 * R, 0x18E3);
-  // sweep, with a short fading trail behind the leading edge
-  float sweep = (now % 3000) / 3000.0f * 6.2832f;
-  for (int t = 0; t < 6; t++) {
-    float a = sweep - t * 0.09f;
-    uint16_t shade = t == 0 ? 0x3DEA : t < 3 ? 0x2B4A : 0x1949;
-    canvas.drawLine(cx, cy, cx + cosf(a) * R, cy + sinf(a) * R, shade);
-  }
-
-  int live = 0, strongest = -1;
-  float pulse = 3.5f + 1.5f * sinf(now / 260.0f);        // smooth threat-ring pulse
-  for (int i = 0; i < MAX_DEVS; i++) {
-    Dev& d = devs[i];
-    if (!d.used || now - d.last > ACTIVE_MS) continue;
-    if (!(scanMask & (1 << d.cat))) continue;
-    live++;
-    if (strongest < 0 || d.rssi > devs[strongest].rssi) strongest = i;
-    float ang = (macHash(d.mac) % 360) * 0.01745f;
-    float rad = R * (1.0f - constrain((d.rssi + 95) / 60.0f, 0.0f, 1.0f));
-    if (d.rdrR <= 0.1f) d.rdrR = rad;                    // first sight: place directly
-    else d.rdrR += (rad - d.rdrR) * 0.2f;                // otherwise glide to new distance
-    int x = cx + cosf(ang) * d.rdrR, y = cy + sinf(ang) * d.rdrR;
-    uint16_t c = d.ign ? COL_FAINT : catColor(d.cat);
-    canvas.fillCircle(x, y, isThreat(d.cat) ? 3 : 2, c);
-    if (isThreat(d.cat) && !d.ign) canvas.drawCircle(x, y, (int)pulse, c);
-  }
-  canvas.fillCircle(cx, cy, 2, COL_OK);
-
-  canvas.setFont(&fonts::Font0);
-  canvas.setTextColor(COL_DIM);
-  char buf[40];
-  snprintf(buf, sizeof(buf), "%d in range   center = you", live);
-  canvas.drawCentreString(buf, 120, 128 - 6);
-  if (strongest >= 0) {
-    const Dev& d = devs[strongest];
-    canvas.setTextColor(catColor(d.cat));
-    snprintf(buf, sizeof(buf), "closest: %s %ddBm", labelFor(d.cat, d.method), d.rssi);
-    canvas.drawString(buf, 4, 18);
-  }
-  drawHint("B refresh   hold B: back");
-}
-
-static int convoyUnits();   // defined later, next to the convoy detector
-
-// A one-screen verdict for the current sweep: is this place clean, what is the
-// worst thing seen, and did anything follow you or arrive as a convoy. Computed
-// live from the device table (what is here and recently seen).
-static void drawSummary() {
-  drawHeader("SWEEP SUMMARY");
-  uint32_t now = millis();
-  int total = 0, threats = 0, following = 0, strongest = -1;
-  int perCat[CAT_COUNT] = {};
-  for (int i = 0; i < MAX_DEVS; i++) {
-    const Dev& d = devs[i];
-    if (!d.used) continue;
-    total++;
-    if (d.persist) following++;
-    if (isThreat(d.cat) && d.conf >= CONF_ALERT) {
-      threats++;
-      perCat[d.cat]++;
-      if (strongest < 0 || d.peak > devs[strongest].peak) strongest = i;
-    }
-  }
-  int convoy = convoyUnits();
-
-  uint32_t secs = (now - sessionStart) / 1000;
-  char buf[48];
-  canvas.setFont(&fonts::Font0);
-  canvas.setTextColor(COL_DIM);
-  if (secs < 600) snprintf(buf, sizeof(buf), "scanned %lum %lus   %d devices seen",
-                           (unsigned long)(secs / 60), (unsigned long)(secs % 60), total);
-  else snprintf(buf, sizeof(buf), "scanned %lu min   %d devices seen",
-                (unsigned long)(secs / 60), total);
-  canvas.drawString(buf, 4, 17);
-
-  // verdict
-  canvas.setTextDatum(middle_center);
-  canvas.setFont(&fonts::FreeSansBold12pt7b);
-  if (threats == 0) {
-    canvas.setTextColor(COL_OK);
-    canvas.drawString("AREA CLEAN", 120, 42);
-  } else {
-    canvas.setTextColor(COL_BAD);
-    snprintf(buf, sizeof(buf), "%d THREAT%s", threats, threats == 1 ? "" : "S");
-    canvas.drawString(buf, 120, 42);
-  }
-  canvas.setTextDatum(top_left);
-
-  int y = 60;
-  if (strongest >= 0) {
-    const Dev& d = devs[strongest];
-    canvas.setFont(&fonts::Font0);
-    canvas.setTextColor(catColor(d.cat));
-    snprintf(buf, sizeof(buf), "worst: %s  %ddBm", labelFor(d.cat, d.method), d.peak);
-    canvas.drawString(buf, 4, y);
-    y += 12;
-    // up to three category tallies
-    canvas.setTextColor(COL_DIM);
-    char line[48] = "";
-    for (int c = 0; c < CAT_COUNT; c++) {
-      if (!perCat[c]) continue;
-      char seg[16];
-      snprintf(seg, sizeof(seg), "%d %s  ", perCat[c], CAT_SHORT[c]);
-      if (strlen(line) + strlen(seg) < sizeof(line)) strlcat(line, seg, sizeof(line));
-    }
-    canvas.drawString(line, 4, y);
-    y += 12;
-  }
-
-  if (following) {
-    canvas.setTextColor(COL_BAD);
-    snprintf(buf, sizeof(buf), "** %d following you **", following);
-    canvas.drawString(buf, 4, y);
-    y += 11;
-  }
-  if (convoy >= CONVOY_MIN) {
-    canvas.setTextColor(COL_BAD);
-    snprintf(buf, sizeof(buf), "** convoy: %d units **", convoy);
-    canvas.drawString(buf, 4, y);
-    y += 11;
-  }
-  if (!following && convoy < CONVOY_MIN && threats == 0) {
-    canvas.setTextColor(COL_FAINT);
-    canvas.drawString("nothing is tailing you", 4, y);
-  }
-  drawHint("B refresh   hold A: new sweep   hold B: back");
-}
-
-static void drawPick() {
-  drawHeader("CHOOSE RADIO");
-  mesh::Radio list[6];
-  int n = mesh::radios(list, 6);
-  if (sel >= n) sel = n ? n - 1 : 0;
-  drawRows(n, 19, 8, [&](int i, char* left, char* right, uint16_t*) {
-    strlcpy(left, list[i].name, 30);
-    snprintf(right, 16, "%d dBm", list[i].rssi);
-  });
-  if (!n) {
-    canvas.setTextColor(COL_FAINT);
-    canvas.drawCentreString("no radios heard yet", 120, 52);
-    canvas.drawCentreString("turn on Bluetooth on the radio and", 120, 68);
-    canvas.drawCentreString("disconnect any phone from it", 120, 80);
-  }
-  drawHint("A connect   B next   hold B: back");
-}
-
-static void draw() {
-  canvas.fillScreen(TFT_BLACK);
-  canvas.setFont(&fonts::Font0);
-  canvas.setTextDatum(top_left);
-  uiAnimating = false;             // drawRows re-sets this while a highlight slides
-  bool banner = millis() < bannerUntil &&
-                (bannerConvoy > 0 || bannerConv >= 0 || (bannerDev >= 0 && devs[bannerDev].used));
-  if (banner && screen != SCR_TYPE) drawBanner();
-  else switch (screen) {
-    case SCR_DETECT:   drawDetect(); break;
-    case SCR_MESH:     drawMesh(); break;
-    case SCR_THREAD:   drawThread(); break;
-    case SCR_COMPOSE:  drawCompose(); break;
-    case SCR_TYPE:     drawType(); break;
-    case SCR_SETTINGS: drawSettings(); break;
-    case SCR_PICK:     drawPick(); break;
-    case SCR_SCAN:     drawScan(); break;
-    case SCR_FIND:     drawFind(); break;
-    case SCR_TRACK:    drawTrack(); break;
-    case SCR_BASELINE: drawBaseline(); break;
-    case SCR_RADAR:    drawRadar(); break;
-    case SCR_SUMMARY:  drawSummary(); break;
-  }
-  canvas.pushSprite(0, 0);
-}
-
-static void go(Screen s) {
-  screen = s;
-  sel = 0;
-  scroll = 0;
-}
-
-static void startTyping(uint8_t purpose) {
-  typePurpose = purpose;
-  typingPin = purpose != TYPE_MSG;
-  typedLen = 0;
-  typed[0] = '\0';
-  charIdx = typingPin ? 0 : 3;     // '0' or 'a'
-  screen = SCR_TYPE;
-}
-
-static void wipeForDuress() {
-  mesh::forget();
-  baselineState = BL_OFF;
-  blCount = 0;
-}
-
-static void finishTyping(bool accept) {
-  uint32_t v = strtoul(typed, nullptr, 10);
-  switch (typePurpose) {
-    case TYPE_MSG:
-      if (accept && typedLen) mesh::send(curConv, typed);
-      go(SCR_THREAD);
-      break;
-    case TYPE_RADIO_PIN:
-      if (accept && typedLen == 6) mesh::setPin(v);
-      go(SCR_SETTINGS);
-      sel = 1;
-      break;
-    case TYPE_LOCK_PIN:
-      if (accept && typedLen == 6) {
-        lockPin = v;
-        lockOn = true;
-        uiPrefs.putBool("lockon", true);
-        uiPrefs.putUInt("lockpin", v);
-      }
-      go(SCR_SETTINGS);
-      break;
-    case TYPE_DURESS_PIN:
-      if (accept && typedLen == 6) {
-        duressPin = v;
-        uiPrefs.putUInt("duress", v);
-      }
-      go(SCR_SETTINGS);
-      break;
-    case TYPE_UNLOCK:
-      if (typedLen == 6 && lockOn && v == lockPin) {
-        locked = false;
-        go(SCR_DETECT);
-      } else if (typedLen == 6 && lockOn && duressPin && v == duressPin) {
-        wipeForDuress();
-        locked = false;
-        go(SCR_DETECT);
-      } else {
-        M5.Speaker.tone(300, 200);   // wrong code, ask again
-        startTyping(TYPE_UNLOCK);
-      }
-      break;
-  }
-}
-
-static void changeSetting(int i) {
-  switch (i) {
-    case 0: go(SCR_PICK); break;
-    case 1: startTyping(TYPE_RADIO_PIN); break;
-    case 2:
-      fwdOn = !fwdOn;
-      uiPrefs.putBool("fwd", fwdOn);
-      break;
-    case 3: {
-      // next channel index that exists on the radio
-      for (int step = 1; step <= 8; step++) {
-        uint8_t cand = (fwdCh + step) % 8;
-        bool exists = false;
-        for (int k = 0; k < MESH_MAX_CONVS; k++) {
-          const mesh::Conv& c = mesh::conv(k);
-          if (c.used && c.channel && c.chIdx == cand) exists = true;
-        }
-        if (exists) { fwdCh = cand; break; }
-      }
-      uiPrefs.putUChar("fwdch", fwdCh);
-      break;
-    }
-    case 4: mesh::announce(); break;
-    case 5: muted = !muted; break;
-    case 7:
-      screenOffSecs = screenOffSecs == 0 ? 15 : screenOffSecs == 15 ? 60 : screenOffSecs == 60 ? 300 : 0;
-      uiPrefs.putUShort("soff", screenOffSecs);
-      break;
-    case 8:
-      stealthOn = !stealthOn;
-      uiPrefs.putBool("stealth", stealthOn);
-      applyStealth();
-      break;
-    case 9:
-      if (lockOn) {                       // turn the lock off
-        lockOn = false;
-        uiPrefs.putBool("lockon", false);
-      } else {
-        startTyping(TYPE_LOCK_PIN);
-      }
-      break;
-    case 10: startTyping(TYPE_DURESS_PIN); break;
-    case 11:
-      reportOn = !reportOn;
-      uiPrefs.putBool("report", reportOn);
-      break;
-    case 12:
-      closeAlarm = !closeAlarm;
-      uiPrefs.putBool("close", closeAlarm);
-      break;
-    case 13:
-      ignCount = 0;
-      uiPrefs.remove("ign");
-      for (auto& d : devs) d.ign = false;
-      break;
-    case 14:
-      if (canarySsid[0]) {                 // arm / disarm; set the name from the app
-        canaryOn = !canaryOn;
-        uiPrefs.putBool("canon", canaryOn);
-      }
-      break;
-    case 6:
-      brightness = brightness >= 250 ? 30 : brightness >= 160 ? 255 : brightness >= 90 ? 160 : 90;
-      M5.Display.setBrightness(brightness);
-      uiPrefs.putUChar("bri", brightness);
-      break;
-  }
-}
+#include "ui.h"
 
 // USB serial debug commands: "a" / "b" click, "A" / "B" hold, "pick NAME" chooses
 // the radio whose name contains NAME, "pin 123456" sets the radio PIN,
 // "fake" injects a test beacon, "clear" empties the detection list, "canary
 // <ssid>" arms the canary bait name (bare "canary" clears it), "lockoff" clears
-// the device lock, "shot" dumps the screen as RGB565 hex.
+// the device lock, "shot" dumps the screen as RGB565 hex, "perf" prints frame
+// statistics since the last "perf".
 static bool simA, simB, simAHold, simBHold;
+static struct { uint32_t frames, drawUs, drawMax, gapMax, since; } perf;
 
 static void serialCommands() {
   static char cmd[64];
@@ -2254,8 +966,8 @@ static void serialCommands() {
     else if (!strcmp(cmd, "clear")) wantClear = true;
     else if (!strncmp(cmd, "canary ", 7)) setCanary(cmd + 7);
     else if (!strcmp(cmd, "canary")) setCanary("");
-    else if (!strcmp(cmd, "home")) { screen = SCR_DETECT; sel = 0; }
-    else if (!strcmp(cmd, "summary")) { screen = SCR_SUMMARY; sel = 4; }
+    else if (!strcmp(cmd, "home")) goHome();
+    else if (!strcmp(cmd, "summary")) { goHome(); openScreen(SCR_SUMMARY); }
     else if (!strcmp(cmd, "blescan")) bleDebugUntil = millis() + 25000;
     else if (!strcmp(cmd, "lockoff")) {
       lockOn = false; locked = false;
@@ -2303,165 +1015,74 @@ static void serialCommands() {
     }
     else if (!strcmp(cmd, "fakefollow")) wantFakeFollow = true;
     else if (!strncmp(cmd, "pin ", 4)) mesh::setPin(strtoul(cmd + 4, nullptr, 10));
+    else if (!strcmp(cmd, "perf")) {
+      uint32_t ms = millis() - perf.since;
+      Serial.printf("{\"t\":\"perf\",\"fps\":%.1f,\"draw_us\":%lu,\"draw_max_us\":%lu,\"gap_max_ms\":%lu,\"heap\":%lu}\n",
+                    perf.frames * 1000.0f / (ms ? ms : 1), (unsigned long)(perf.frames ? perf.drawUs / perf.frames : 0),
+                    (unsigned long)perf.drawMax, (unsigned long)perf.gapMax, (unsigned long)ESP.getFreeHeap());
+      perf = {};
+      perf.since = millis();
+    }
     else if (!strcmp(cmd, "shot")) {
-      const uint8_t* px = (const uint8_t*)canvas.getBuffer();
+      const uint8_t* px = (const uint8_t*)g::fb;
+      static const char HEX_DIGITS[] = "0123456789abcdef";
+      char row[962];
       Serial.println("SHOT 240 135");
       for (int y = 0; y < 135; y++) {
-        for (int x = 0; x < 480; x++) Serial.printf("%02x", px[y * 480 + x]);
-        Serial.println();
+        for (int x = 0; x < 480; x++) {
+          row[x * 2] = HEX_DIGITS[px[y * 480 + x] >> 4];
+          row[x * 2 + 1] = HEX_DIGITS[px[y * 480 + x] & 15];
+        }
+        row[960] = '\n'; row[961] = '\0';
+        Serial.print(row);
       }
       Serial.println("END");
     }
   }
 }
 
-static void handleButtons() {
-  static uint32_t lastRepeat = 0;
-  bool a = M5.BtnA.wasClicked() || simA, aHold = M5.BtnA.wasHold() || simAHold;
-  bool b = M5.BtnB.wasClicked() || simB, bHold = M5.BtnB.wasHold() || simBHold;
+static bool inputSeen = false;        // draw the response right away
+static void readButtons() {
+  static uint32_t aDown = 0, bDown = 0;
+  static bool swallow = false;        // the press that woke the screen does nothing else
+  uint32_t now = millis();
+  bool pa = M5.BtnA.isPressed(), pb = M5.BtnB.isPressed();
+  if (!pa) aDown = 0; else if (!aDown) aDown = now;
+  if (!pb) bDown = 0; else if (!bDown) bDown = now;
+
+  bool ca = M5.BtnA.wasClicked(), cb = M5.BtnB.wasClicked(), ha = M5.BtnA.wasHold(), hb = M5.BtnB.wasHold();
+  if (ca || cb || ha || hb)
+    Serial.printf("{\"t\":\"btn\",\"a\":%d,\"b\":%d,\"hold\":%d}\n", ca || ha, cb || hb, ha || hb);
+  Input in = {ca || simA, cb || simB, ha || simAHold, hb || simBHold,
+              aDown ? now - aDown + 1 : 0, bDown ? now - bDown + 1 : 0};
   simA = simB = simAHold = simBHold = false;
-  if (M5.BtnA.wasClicked() || M5.BtnB.wasClicked() || M5.BtnA.wasHold() || M5.BtnB.wasHold()) {
-    char line[64];
-    snprintf(line, sizeof(line), "{\"t\":\"btn\",\"a\":%d,\"b\":%d,\"hold\":%d}", M5.BtnA.wasClicked() || M5.BtnA.wasHold(),
-             M5.BtnB.wasClicked() || M5.BtnB.wasHold(), M5.BtnA.wasHold() || M5.BtnB.wasHold());
-    Serial.println(line);
-  }
-  if (a || b || aHold || bHold) {
-    bannerUntil = 0;
-    bannerConvoy = 0;
-    uiAnimating = true;              // start redrawing fast so the slide is smooth
-    bool wasAsleep = asleep;
+  bool event = in.a || in.b || in.aHold || in.bHold;
+  if (pa || pb || event) {
+    if (asleep) swallow = true;
     wake();
-    if (wasAsleep) return;                // the first press only wakes the screen
   }
-
-  switch (screen) {
-    case SCR_DETECT:
-      if (a) { muted = !muted; if (!muted) M5.Speaker.tone(1500, 50); }
-      if (b) go(SCR_SCAN);
-      if (bHold) go(SCR_MESH);
-      break;
-
-    case SCR_MESH: {
-      int ord[MESH_MAX_CONVS];
-      int n = mesh::order(ord);
-      if (b && n) sel = (sel + 1) % n;
-      if (a && n) { curConv = ord[sel]; go(SCR_THREAD); }
-      if (bHold) go(SCR_SETTINGS);
-      break;
-    }
-
-    case SCR_THREAD:
-      if (b) scroll = threadTop ? 0 : scroll + 4;
-      if (a && mesh::state() == mesh::READY) go(SCR_COMPOSE);
-      if (bHold) go(SCR_MESH);
-      break;
-
-    case SCR_COMPOSE:
-      if (b) sel = (sel + 1) % CANNED_COUNT;
-      if (a) {
-        if (sel == 0) startTyping(TYPE_MSG);
-        else { mesh::send(curConv, CANNED[sel]); go(SCR_THREAD); }
-      }
-      if (bHold) go(SCR_THREAD);
-      break;
-
-    case SCR_TYPE: {
-      const char* set = typingPin ? CHARS_PIN : CHARS_TEXT;
-      int n = strlen(set);
-      if (b) charIdx = (charIdx + 1) % n;
-      if (M5.BtnB.isHolding() && millis() - lastRepeat > 110) {
-        lastRepeat = millis();
-        charIdx = (charIdx + 1) % n;
-      }
-      if (aHold && typedLen) typed[--typedLen] = '\0';
-      if (a) {
-        char ch = set[charIdx];
-        int max = typingPin ? 6 : MESH_TEXT_MAX;
-        if (ch == '\x01') finishTyping(true);
-        else if (ch == '\x02') finishTyping(false);
-        else if (typedLen < max) { typed[typedLen++] = ch; typed[typedLen] = '\0'; }
-      }
-      break;
-    }
-
-    case SCR_SETTINGS:
-      if (b) sel = (sel + 1) % SETTING_COUNT;
-      if (a) changeSetting(sel);
-      if (aHold && sel == 0) mesh::forget();
-      if (bHold) go(SCR_DETECT);
-      break;
-
-    case SCR_SCAN:
-      if (b) sel = (sel + 1) % MENU_ROWS;
-      if (a) {
-        if (sel == 0) go(SCR_MESH);
-        else if (sel == 1) go(SCR_FIND);
-        else if (sel == 2) go(SCR_BASELINE);
-        else if (sel == 3) go(SCR_RADAR);
-        else if (sel == 4) go(SCR_SUMMARY);
-        else toggleScan(sel - MENU_APPS);
-      }
-      if (bHold) go(SCR_DETECT);
-      break;
-
-    case SCR_FIND: {
-      int list[MAX_DEVS];
-      int n = findList(list);
-      if (b && n) sel = (sel + 1) % n;
-      if (aHold && n) {                               // silence / unsilence this device
-        ignToggle(macHash(devs[list[sel]].mac));
-        devs[list[sel]].ign = ignored(macHash(devs[list[sel]].mac));
-      } else if (a && n) {
-        findIdx = list[sel];
-        findId = devs[findIdx].id;
-        memcpy(findMac, devs[findIdx].mac, 6);
-        finding = true;
-        screen = SCR_TRACK;
-      }
-      if (bHold) { go(SCR_SCAN); sel = 3; }
-      break;
-    }
-
-    case SCR_RADAR:
-      if (bHold) { go(SCR_SCAN); sel = 3; }
-      break;
-
-    case SCR_SUMMARY:
-      if (aHold) { memset(devs, 0, sizeof(devs)); bannerDev = -1; sessionStart = millis(); }
-      if (bHold) { go(SCR_SCAN); sel = 4; }
-      break;
-
-    case SCR_TRACK:
-      if (a) muted = !muted;
-      if (bHold) { finding = false; go(SCR_FIND); }
-      break;
-
-    case SCR_BASELINE:
-      if (a) {
-        if (baselineState == BL_OFF) {
-          blCount = 0;
-          baselineState = BL_LEARNING;
-          blLearnUntil = millis() + BL_LEARN_MS;
-        } else if (baselineState == BL_LEARNING) {
-          baselineState = BL_ACTIVE;
-        } else {
-          baselineState = BL_OFF;
-          blCount = 0;
-        }
-      }
-      if (bHold) go(SCR_SCAN);
-      break;
-
-    case SCR_PICK: {
-      mesh::Radio list[6];
-      int n = mesh::radios(list, 6);
-      if (b && n) sel = (sel + 1) % n;
-      if (a && n) { mesh::choose(list[sel].slot); go(SCR_MESH); }
-      if (bHold) go(SCR_SETTINGS);
-      break;
-    }
+  if (swallow) {
+    if (!pa && !pb) swallow = false;  // released, and its click is dropped with it
+    in = {};
   }
+  if (event) inputSeen = true;
+  handleInput(in);
+}
+
+// Hands the finished frame to the display by DMA and returns at once; the next
+// frame is only drawn when frameSent() says the buffer is free again.
+static bool pushing = false;
+static bool frameSent() {
+  if (!pushing) return true;
+  if (M5.Display.dmaBusy()) return false;
+  M5.Display.endWrite();
+  pushing = false;
+  return true;
+}
+static void pushFrame() {
+  M5.Display.startWrite();
+  M5.Display.pushImageDMA(0, 0, g::W, g::H, (const lgfx::swap565_t*)g::fb);
+  pushing = true;
 }
 
 // Sends pending alerts to the mesh, spaced out to respect LoRa airtime.
@@ -2587,52 +1208,6 @@ static void convoyCheck() {
   raiseConvoy(n);
 }
 
-// Animated boot splash: brand mark, wordmark, and a radar sweep with a filling
-// progress bar. p runs 0..1 over the animation.
-static void drawSplash(float p) {
-  canvas.fillSprite(0x0841);                               // near-black ground
-  // decorative radar arcs + sweep, tucked into the bottom-right so they stay
-  // clear of the wordmark
-  const int cx = 232, cy = 150;
-  for (int r = 40; r <= 150; r += 28) canvas.drawCircle(cx, cy, r, 0x1084);
-  float a = 3.1416f + p * 6.2832f;
-  canvas.drawLine(cx, cy, cx + cosf(a) * 150, cy + sinf(a) * 150, 0x236B);
-
-  // logo tile with "M"
-  const int lx = 6, ly = 33, ls = 28;
-  canvas.fillRoundRect(lx, ly, ls, ls, 7, COL_BRAND);
-  canvas.setTextDatum(middle_center);
-  canvas.setFont(&fonts::FreeSansBold18pt7b);
-  canvas.setTextColor(TFT_BLACK);
-  canvas.drawString("M", lx + ls / 2, ly + ls / 2 - 1);
-
-  // wordmark: Mesh (white) + Watch (brand)
-  canvas.setTextDatum(middle_left);
-  const int tx = lx + ls + 6;
-  canvas.setTextColor(TFT_WHITE);
-  canvas.drawString("Mesh", tx, ly + ls / 2 - 1);
-  int w = canvas.textWidth("Mesh");
-  canvas.setTextColor(COL_BRAND);
-  canvas.drawString("Watch", tx + w, ly + ls / 2 - 1);
-
-  // tagline + version
-  canvas.setTextDatum(top_left);
-  canvas.setFont(&fonts::Font0);
-  canvas.setTextColor(COL_DIM);
-  canvas.drawString("passive counter-surveillance detector", 20, 84);
-  char v[40];
-  snprintf(v, sizeof(v), "v%s   M5Stack StickS3", FW_VERSION);
-  canvas.setTextColor(COL_FAINT);
-  canvas.drawString(v, 20, 98);
-
-  // progress bar
-  const int px = 20, pw = 200, py = 118;
-  canvas.drawRoundRect(px, py, pw, 6, 2, 0x2965);
-  int fill = (int)(pw * constrain(p, 0.0f, 1.0f));
-  if (fill > 2) canvas.fillRoundRect(px, py, fill, 6, 2, COL_BRAND);
-  canvas.pushSprite(0, 0);
-}
-
 // --------------------------------------------------------------------- main
 void setup() {
   auto cfg = M5.config();
@@ -2672,21 +1247,26 @@ void setup() {
   tzset();
   M5.Display.setRotation(1);
   M5.Display.setBrightness(brightness);
-  canvas.setColorDepth(16);
-  canvas.createSprite(240, 135);
+  M5.BtnA.setHoldThresh(HOLD_MS);
+  M5.BtnB.setHoldThresh(HOLD_MS);
+  g::fb = (uint16_t*)heap_caps_calloc(g::W * g::H, 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  prevFb = (uint16_t*)ps_malloc(g::W * g::H * 2);     // without it, screens simply cut
+  if (!g::fb) { Serial.println("{\"t\":\"dbg\",\"msg\":\"no memory for the screen\"}"); delay(1000); ESP.restart(); }
   M5.Speaker.setVolume(160);
 
   // boot splash (plays over the radio/scanner init that follows)
   M5.Speaker.tone(1500, 70);
   M5.Speaker.tone(2200, 90, -1, false);
   uint32_t t0 = millis();
-  while (millis() - t0 < 1500) {
+  while (millis() - t0 < 1300) {
     M5.update();
     if (M5.BtnA.wasClicked() || M5.BtnB.wasClicked()) break;   // tap to skip
-    drawSplash((millis() - t0) / 1500.0f);
-    delay(20);
+    if (frameSent()) { drawSplash((millis() - t0) / 1300.0f); pushFrame(); }
+    delay(1);
   }
+  while (!frameSent()) delay(1);
   drawSplash(1.0f);
+  pushFrame();
 
   hitQ = xQueueCreate(48, sizeof(Hit));
   wifiStart();
@@ -2695,10 +1275,15 @@ void setup() {
   if (stealthOn) applyStealth();
   emitStatus();
 
+  batLevel = constrain((int)M5.Power.getBatteryLevel(), 0, 100);
+  batCharging = M5.Power.isCharging();
+  radarInit();
+  goHome();                           // slides in over the splash
   if (lockOn && lockPin) {
     locked = true;
     startTyping(TYPE_UNLOCK);
   }
+  lastInput = millis();
 }
 
 void loop() {
@@ -2709,10 +1294,11 @@ void loop() {
 
   M5.update();
   serialCommands();
-  handleButtons();
+  readButtons();
 
   // While tracking a WiFi device, stay on its channel instead of hopping.
-  bool tracking = screen == SCR_TRACK && findValid();
+  finding = screen == SCR_TRACK;
+  bool tracking = finding && findValid();
   uint8_t lockCh = tracking ? devs[findIdx].ch : 0;
   if (lockCh) {
     if (curChannel != lockCh) {
@@ -2745,7 +1331,6 @@ void loop() {
   if (!asleep && screenOffSecs && !tracking && now >= bannerUntil &&
       (int32_t)(now - lastInput) > (int32_t)(screenOffSecs * 1000UL)) {
     asleep = true;
-    M5.Display.setBrightness(0);
   }
 
   if (baselineState == BL_LEARNING && (int32_t)(now - blLearnUntil) >= 0) baselineState = BL_ACTIVE;
@@ -2802,7 +1387,7 @@ void loop() {
     }
   }
 
-  mesh::loop();   // connecting to the radio blocks for a few seconds
+  mesh::loop();
   if (mesh::state() != lastMeshState) {
     lastMeshState = mesh::state();
     char line[96];
@@ -2838,15 +1423,15 @@ void loop() {
 
   if (wantClear) {
     wantClear = false;
-    memset(devs, 0, sizeof(devs));
-    bannerDev = -1;
-    sessionStart = millis();
+    clearDevs();
   }
-  if (wantList) {
-    wantList = false;
-    emitStatus();
-    for (auto& d : devs) if (d.used) emitDev(d, "list");
-    sendLine("{\"t\":\"end\"}");
+  // The app asked for everything: one device per pass, so the screen keeps moving.
+  static int listAt = -1;
+  if (wantList) { wantList = false; listAt = 0; emitStatus(); }
+  if (listAt >= 0) {
+    while (listAt < MAX_DEVS && !devs[listAt].used) listAt++;
+    if (listAt < MAX_DEVS) emitDev(devs[listAt++], "list");
+    else { listAt = -1; sendLine("{\"t\":\"end\"}"); }
   }
   if (wantFakeFollow) {
     wantFakeFollow = false;
@@ -2900,21 +1485,45 @@ void loop() {
     lastStatus = now;
     emitStatus();
   }
-  // Fade the backlight up after a wake, over ~260 ms.
-  if (wakeFadeStart) {
-    uint32_t el = now - wakeFadeStart;
-    if (el >= 260) { M5.Display.setBrightness(brightness); wakeFadeStart = 0; }
-    else M5.Display.setBrightness((uint8_t)((uint32_t)brightness * el / 260));
+  static uint32_t lastBat = 0;
+  if (now - lastBat >= 3000) {
+    lastBat = now;
+    batLevel = constrain((int)M5.Power.getBatteryLevel(), 0, 100);
+    batCharging = M5.Power.isCharging();
   }
 
-  // Redraw fast (~30 fps) for anything that is animating — the radar sweep, the
-  // type/track screens, a live banner, a sliding list highlight, or a wake fade
-  // — and slowly otherwise to save power.
-  bool animated = screen == SCR_TYPE || screen == SCR_TRACK || screen == SCR_RADAR ||
-                  screen == SCR_SUMMARY || now < bannerUntil || uiAnimating || wakeFadeStart;
-  if (!asleep && now - lastDraw >= (animated ? 33u : 110u)) {
-    lastDraw = now;
-    draw();
+  // The backlight always glides: waking, sleeping and changing brightness.
+  static float light = -1;
+  static uint32_t lastLight = 0;
+  float goal = asleep ? 0 : brightness;
+  if (light < 0) light = goal;
+  if (light != goal && now - lastLight >= 10) {
+    light += (goal - light) * (1 - expf(-(float)min((uint32_t)50, now - lastLight) / 70.0f));
+    if (fabsf(goal - light) < 1) light = goal;
+    M5.Display.setBrightness((uint8_t)light);
+    lastLight = now;
   }
-  delay(5);
+
+  // Full rate while something moves, slower for gentle ambient motion, slower
+  // still when nobody has touched the stick for a while.
+  static uint32_t lastFrame = 0;
+  uint32_t t = millis();
+  bool idle = (int32_t)(t - lastInput) > 30000;
+  uint32_t interval = uiMoving ? 16 : uiAmbient && !idle ? 40 : 100;
+  if (uiMoving && idle && !tracking) interval = 40;       // the radar left running
+  if ((holdA || holdB || sheetP > 0) && interval > 33) interval = 33;
+  static bool wasMoving = false;
+  if ((!asleep || light > 0) && (inputSeen || t - lastFrame >= interval) && frameSent()) {
+    inputSeen = false;
+    if (wasMoving && t - lastFrame > perf.gapMax) perf.gapMax = t - lastFrame;
+    lastFrame = t;
+    uint32_t us = micros();
+    drawFrame(millis());
+    us = micros() - us;
+    pushFrame();
+    wasMoving = uiMoving;
+    perf.frames++; perf.drawUs += us;
+    if (us > perf.drawMax) perf.drawMax = us;
+  }
+  delay(1);
 }

@@ -195,13 +195,21 @@ class ClientCB : public NimBLEClientCallbacks {
   }
 };
 
-static bool write(const uint8_t* d, size_t len) {
-  if (!rxChr) return false;
-  return rxChr->writeValue(d, len, true);
-}
+// Connecting takes seconds and every write waits for the radio's answer, so both
+// run on their own task and the interface never waits for Bluetooth. The worker
+// only talks to NimBLE; all other state here belongs to loop().
+static QueueHandle_t jobQ;            // a Frame to write; len 0 = connect to jobAddr
+static NimBLEAddress jobAddr;
+static struct { bool ok, paired; NimBLERemoteCharacteristic* rx; } result;
+static bool connBusy = false;         // a connect job is out
+static bool connAbandon = false;      // the user changed radio meanwhile
+static volatile bool connDone = false;
 
 static void request(const uint8_t* d, size_t len) {
-  write(d, len);
+  Frame f;
+  f.len = len;
+  memcpy(f.d, d, len);
+  xQueueSend(jobQ, &f, 0);
   waiting = true;
   deadline = millis() + STEP_TIMEOUT;
 }
@@ -211,37 +219,65 @@ static void resumeScan() {
   if (!scan->isScanning()) scan->start(0, nullptr, false);
 }
 
-static void connectRadio() {
-  st = CONNECTING;
+static void workerConnect() {
   NimBLEDevice::getScan()->stop();
   if (!client) {
-    client = NimBLEDevice::createClient();
-    client->setClientCallbacks(new ClientCB(), true);
-    client->setConnectTimeout(8);
+    NimBLEClient* c = NimBLEDevice::createClient();
+    c->setClientCallbacks(new ClientCB(), true);
+    c->setConnectTimeout(8);
+    client = c;
   }
-  dropped = false;
-  dbg("connecting to %s (%s)", savedLabel, foundAddr.toString().c_str());
-  bool ok = client->connect(foundAddr);
+  dbg("connecting to %s", jobAddr.toString().c_str());
+  bool ok = client->connect(jobAddr);
   dbg("connect %s err %d rssi %d mtu %d", ok ? "ok" : "failed", client->getLastError(),
       ok ? client->getRssi() : 0, ok ? client->getMTU() : 0);
   bool paired = ok && client->secureConnection();
   if (ok) dbg("secure %s err %d", paired ? "ok" : "failed", client->getLastError());
   NimBLERemoteService* svc = paired ? client->getService(NUS_SVC) : nullptr;
   NimBLERemoteCharacteristic* tx = svc ? svc->getCharacteristic(NUS_TX) : nullptr;
-  rxChr = svc ? svc->getCharacteristic(NUS_RX) : nullptr;
-  if (paired) dbg("service %d tx %d rx %d", svc != nullptr, tx != nullptr, rxChr != nullptr);
-  if (tx && rxChr && tx->subscribe(true, notifyCB)) {
-    xQueueReset(frameQ);
+  NimBLERemoteCharacteristic* rx = svc ? svc->getCharacteristic(NUS_RX) : nullptr;
+  if (paired) dbg("service %d tx %d rx %d", svc != nullptr, tx != nullptr, rx != nullptr);
+  xQueueReset(frameQ);
+  if (!(tx && rx && tx->subscribe(true, notifyCB))) rx = nullptr;
+  if (!rx && client->isConnected()) client->disconnect();
+  result.ok = ok; result.paired = paired; result.rx = rx;
+}
+
+static void worker(void*) {
+  Frame f;
+  for (;;) {
+    if (xQueueReceive(jobQ, &f, portMAX_DELAY) != pdTRUE) continue;
+    if (!f.len) { workerConnect(); connDone = true; }
+    else if (result.rx && client->isConnected()) result.rx->writeValue(f.d, f.len, true);
+  }
+}
+
+static void connectRadio() {
+  st = CONNECTING;
+  jobAddr = foundAddr;
+  dropped = connDone = connAbandon = false;
+  connBusy = true;
+  xQueueReset(jobQ);                  // writes meant for a previous connection
+  Frame f;
+  f.len = 0;
+  xQueueSend(jobQ, &f, 0);
+}
+
+static void finishConnect() {
+  connBusy = connDone = false;
+  if (connAbandon) {                  // another radio was chosen, or this one forgotten
+    if (client->isConnected()) client->disconnect();
+  } else if (result.rx) {
+    rxChr = result.rx;
     st = SYNCING;
     step = ST_QUERY;
     waiting = false;
   } else {
     // Connected but could not pair means the PIN is wrong.
-    st = (ok && !paired) ? PAIR_FAILED : SEARCHING;
-    if (client->isConnected()) client->disconnect();
-    if (ok && !paired) NimBLEDevice::deleteBond(foundAddr);
-    rxChr = nullptr;
-    nextAttempt = millis() + (ok ? RETRY_MS : 3000);
+    bool badPin = result.ok && !result.paired;
+    st = badPin ? PAIR_FAILED : SEARCHING;
+    if (badPin) NimBLEDevice::deleteBond(jobAddr);
+    nextAttempt = millis() + (result.ok ? RETRY_MS : 3000);
   }
   found = false;
   resumeScan();
@@ -536,6 +572,8 @@ static void startStep() {
 // ---------------------------------------------------------------------- API
 void begin() {
   frameQ = xQueueCreate(16, sizeof(Frame));
+  jobQ = xQueueCreate(4, sizeof(Frame));
+  xTaskCreatePinnedToCore(worker, "radio", 6144, nullptr, 1, nullptr, 0);
   prefs.begin("meshwatch", false);
   pinCode = prefs.getUInt("pin", 123456);
   String a = prefs.getString("addr", "");
@@ -549,6 +587,10 @@ void begin() {
 }
 
 void loop() {
+  if (connBusy) {
+    if (connDone) finishConnect();
+    return;
+  }
   if (dropped) {
     dropped = false;
     rxChr = nullptr;
@@ -654,6 +696,10 @@ void setPin(uint32_t p) {
 
 static void reset() {
   if (client && client->isConnected()) client->disconnect();
+  connAbandon = connBusy;
+  rxChr = nullptr;
+  waiting = false;
+  step = ST_IDLE;
   st = SEARCHING;
   memset(convs, 0, sizeof(convs));
   msgUsed = msgHead = 0;

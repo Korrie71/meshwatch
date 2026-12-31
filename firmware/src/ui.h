@@ -1,0 +1,1537 @@
+// The user interface: screens, navigation and motion.
+//
+// Everything is drawn with gfx.h into one framebuffer. All motion is driven by
+// elapsed time, never by frame count, so it looks the same at any frame rate.
+// Included once by main.cpp and by the PC simulator in firmware/sim.
+//
+//   A (front)  select            B (side)  next            hold B  back
+#pragma once
+#include <time.h>
+#include "model.h"
+#include "gfx.h"
+#include "font_data.h"
+
+// Implemented next to the hardware code.
+static void applyStealth();
+static int convoyUnits();
+
+// ------------------------------------------------------------------- theme
+#define RGB565(r, g, b) (uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3))
+static const uint16_t
+  C_BG    = RGB565(8, 11, 14),     C_SURF  = RGB565(24, 31, 37),   C_SEL  = RGB565(38, 50, 58),
+  C_TEXT  = RGB565(236, 241, 243), C_DIM   = RGB565(152, 164, 174), C_FAINT = RGB565(94, 106, 116),
+  C_BRAND = RGB565(61, 220, 151),  C_BAD   = RGB565(255, 92, 97),  C_AMBER = RGB565(255, 190, 70),
+  C_INK   = RGB565(6, 9, 11);
+
+static const char* const CAT_NAME[CAT_COUNT] = {
+  "Flock", "Raven", "Axon", "Tracker", "Glasses", "Deauth", "Beacon", "Mesh",
+  "Rogue AP", "Attack", "Skimmer", "Camera", "Drone", "Canary"
+};
+static const char* const SCAN_NAME[CAT_COUNT] = {
+  "Flock cameras", "Raven gunshot sensors", "Axon body cams, Tasers", "Trackers (AirTag, Tile...)",
+  "Smart glasses", "WiFi deauth attacks", "Beacons (iBeacon...)", "Mesh radios nearby",
+  "Rogue access points", "Attack tools (Flipper...)", "Card skimmers (HC-05...)",
+  "WiFi cameras (Ring, Wyze...)", "Drones (Remote ID)", "Canary SSID (your bait)",
+};
+
+// Preset messages, sent with one press.
+static const char* const CANNED[] = {
+  "Type a message", "OK", "Yes", "No", "On my way", "Where are you?", "Call me",
+  "Need help", "All safe", "Camera spotted here",
+};
+static const int CANNED_COUNT = sizeof(CANNED) / sizeof(CANNED[0]);
+
+#define HOLD_MS   450
+#define HEAD_H    21
+#define ROW_H     23
+#define HINT_MS   2800
+
+// ------------------------------------------------------------------- state
+enum Screen : uint8_t { SCR_DETECT, SCR_MENU, SCR_MESH, SCR_THREAD, SCR_COMPOSE, SCR_TYPE, SCR_SETTINGS,
+                        SCR_GROUP, SCR_PICK, SCR_FILTER, SCR_FIND, SCR_TRACK, SCR_BASELINE, SCR_RADAR,
+                        SCR_SUMMARY };
+
+struct Input {
+  bool a, b, aHold, bHold;          // events: click, or held long enough
+  uint32_t aMs, bMs;                // how long each button has been down, 0 = up
+};
+
+struct Nav { Screen scr; int sel; int32_t key; };
+static Nav navStack[10];
+static int navDepth = 0;
+
+static Screen screen = SCR_DETECT;
+static int sel = 0;                 // cursor in the current list
+static int32_t selKey = -1;         // identity of the selected row, so it survives reordering
+static int curConv = -1, curGroup = 0;
+static float threadTarget = 0;      // chat scroll in pixels
+static bool threadTop = false;
+
+// Text entry. \x01 = accept, \x02 = cancel.
+static const char CHARS_TEXT[] = "\x01\x02 abcdefghijklmnopqrstuvwxyz0123456789.,?!'-:/@";
+static const char CHARS_PIN[]  = "0123456789\x01\x02";
+static char typed[MESH_TEXT_MAX + 1];
+static int typedLen = 0, charIdx = 0;
+enum { TYPE_MSG, TYPE_RADIO_PIN, TYPE_LOCK_PIN, TYPE_DURESS_PIN, TYPE_UNLOCK };
+static uint8_t typePurpose = TYPE_MSG;
+static bool typingPin = false;
+
+// Device lock: an optional unlock code. A separate duress code unlocks too but
+// first wipes the radio pairing and baseline. Off by default; a USB "lockoff"
+// command clears it, so the device can never be locked for good.
+static bool lockOn = false;
+static uint32_t lockPin = 0, duressPin = 0;
+static bool locked = false;
+
+// ------------------------------------------------------------------ motion
+static uint32_t uiNow = 0;
+static float uiDt = 0;              // seconds since the previous frame
+static bool uiMoving = false;       // something is in motion: draw at full rate
+static bool uiAmbient = false;      // gentle idle motion: a lower rate is enough
+static uint32_t enteredAt = 0;      // when the current screen was opened
+static bool snap = true;            // first frame of a screen: place, do not glide
+
+static uint16_t* prevFb = nullptr;  // the outgoing screen during a transition
+static uint32_t transAt = 0;
+static int transDir = 0;            // +1 deeper, -1 back, 0 none
+#define TRANS_MS 240
+
+// Exponential approach: rate is roughly 1/time-constant in 1/s.
+static float glide(float v, float target, float rate = 18, float eps = 0.3f) {
+  if (snap) return target;
+  v += (target - v) * (1 - expf(-uiDt * rate));
+  if (fabsf(target - v) < eps) return target;
+  uiMoving = true;
+  return v;
+}
+static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+static float easeOut(float t) { t = 1 - clamp01(t); return 1 - t * t * t; }
+static float wave(uint32_t period) { return 0.5f + 0.5f * sinf((uiNow % period) * 6.28318f / period); }
+static float signal01(float rssi) { return clamp01((rssi + 95) / 60.0f); }
+
+static void beginTransition(int dir) {
+  if (prevFb && g::fb) { memcpy(prevFb, g::fb, g::W * g::H * 2); transDir = dir; transAt = millis(); }
+  enteredAt = millis();
+  snap = true;
+}
+
+static void enter(Screen s, int row, int32_t key) {
+  screen = s; sel = row; selKey = key; threadTarget = 0;
+}
+// Open a screen on top of this one; back() returns here, cursor included.
+static void openScreen(Screen s) {
+  if (navDepth == 10) { memmove(navStack + 1, navStack + 2, sizeof(Nav) * 8); navDepth--; }
+  navStack[navDepth++] = {screen, sel, selKey};
+  beginTransition(1);
+  enter(s, 0, -1);
+}
+static void back() {
+  if (!navDepth) return;
+  Nav n = navStack[--navDepth];
+  beginTransition(-1);
+  enter(n.scr, n.sel, n.key);
+}
+static void backTo(Screen s) {
+  while (navDepth > 1 && navStack[navDepth - 1].scr != s) navDepth--;
+  back();
+}
+static void goHome() {
+  navDepth = 0;
+  beginTransition(-1);
+  enter(SCR_DETECT, 0, -1);
+}
+
+// Toast: a short confirmation of what a press just did.
+static char toastText[40] = "";
+static uint32_t toastAt = 0;
+static void toast(const char* s) { strlcpy(toastText, s, sizeof(toastText)); toastAt = millis(); }
+
+// ----------------------------------------------------------------- widgets
+struct ClipTo {                     // clip to a box inside the current clip, restore on exit
+  int a, b, c, d;
+  ClipTo(int x, int y, int w, int h) : a(g::cx0), b(g::cy0), c(g::cx1), d(g::cy1) {
+    g::cx0 = max(a, x); g::cy0 = max(b, y); g::cx1 = min(c, x + w); g::cy1 = min(d, y + h);
+    if (g::cx1 < g::cx0) g::cx1 = g::cx0;
+    if (g::cy1 < g::cy0) g::cy1 = g::cy0;
+  }
+  ~ClipTo() { g::cx0 = a; g::cy0 = b; g::cx1 = c; g::cy1 = d; }
+};
+
+// Text limited to maxW: too long fades out at the edge, or scrolls when run is set.
+static void label(const g::Font& f, int x, int y, int maxW, const char* s, uint16_t c, uint16_t bg,
+                  int a = 255, uint32_t runSince = 0) {
+  int w = g::textW(f, s);
+  ClipTo cl(x, y - 4, maxW, f.cap + 9);
+  if (w <= maxW) { g::text(f, x, y, s, c, a); return; }
+  int off = 0;
+  if (runSince) {
+    uint32_t t = uiNow - runSince;
+    int loop = w + 28;
+    if (t > 900) { off = (int)((t - 900) * 0.035f) % loop; uiAmbient = true; }
+    g::text(f, x - off + loop, y, s, c, a);
+  }
+  g::text(f, x - off, y, s, c, a);
+  for (int i = 0; i < 12; i++) g::fill(x + maxW - 12 + i, y - 4, 1, f.cap + 9, bg, (i + 1) * 255 / 12);
+  if (off) for (int i = 0; i < 6; i++) g::fill(x + i, y - 4, 1, f.cap + 9, bg, (6 - i) * 255 / 7);
+}
+
+static void bars(int x, int y, float rssi, uint16_t c, int a = 255) {   // 15x11 signal meter
+  float s = signal01(rssi) * 4;
+  for (int i = 0; i < 4; i++) {
+    int h = 3 + i * 8 / 3;
+    g::rrect(x + i * 4, y + 11 - h, 3, h, 1, C_FAINT, a * 110 / 255);
+    g::rrect(x + i * 4, y + 11 - h, 3, h, 1, c, (int)(clamp01(s - i + 0.25f) * a));
+  }
+}
+
+static void toggle(int x, int y, float on, uint16_t bg) {               // 26x14 switch
+  g::rrect(x, y, 26, 14, 7, C_FAINT, 150);
+  g::rrect(x, y, 26, 14, 7, C_BRAND, (int)(on * 255));
+  g::disc(x + 7 + on * 12, y + 7, 5, on > 0.5f ? C_INK : C_TEXT);
+}
+
+static void spinner(float x, float y, float r, uint16_t c) {
+  for (int i = 0; i < 8; i++) {
+    float an = i * 0.7854f;
+    int age = (int)((uiNow / 90 + 8 - i) % 8);
+    g::disc(x + cosf(an) * r, y + sinf(an) * r, 1.4f, c, 255 - age * 28);
+  }
+  uiAmbient = true;
+}
+
+// Number of characters of s that fit on one line, breaking at spaces.
+static int wrapAt(const g::Font& f, const char* s, int maxW) {
+  int w = 0, lastSpace = -1, i = 0;
+  for (; s[i]; i++) {
+    if (s[i] == ' ') lastSpace = i;
+    w += g::glyph(f, s[i])->adv;
+    if ((w >> 4) > maxW) return lastSpace > 0 ? lastSpace + 1 : (i ? i : 1);
+  }
+  return i;
+}
+static int paragraph(const g::Font& f, int x, int y, int maxW, int lh, const char* s, uint16_t c, int maxLines = 99) {
+  char ln[64];
+  while (*s && maxLines-- > 0) {
+    int n = min(wrapAt(f, s, maxW), (int)sizeof(ln) - 4);
+    memcpy(ln, s, n); ln[n] = '\0';
+    if (!maxLines && s[n]) {                          // more to come, but no room
+      int k = n;
+      do { while (k && ln[k - 1] == ' ') k--; strcpy(ln + k, "..."); } while (g::textW(f, ln) > maxW && k-- > 0);
+    }
+    g::text(f, x, y, ln, c);
+    y += lh; s += n;
+  }
+  return y;
+}
+
+// ------------------------------------------------------------ header, hints
+static int batLevel = 100;          // cached: reading it is a slow I2C transfer
+static bool batCharging = false;
+
+static void header(const char* title, bool live = false) {
+  int x = 232;
+  // battery
+  uint16_t bc = batCharging || batLevel > 50 ? C_BRAND : batLevel > 20 ? C_AMBER : C_BAD;
+  g::rrect(x - 20, 5, 20, 11, 3, C_FAINT);
+  g::rrect(x - 19, 6, 18, 9, 2, C_BG);
+  g::fill(x, 8, 2, 5, C_FAINT);
+  g::rrect(x - 18, 7, fmaxf(2, 16 * batLevel / 100.0f), 7, 1.5f, bc, batCharging ? 130 + (int)(wave(1800) * 125) : 255);
+  if (batCharging) uiAmbient = true;
+  x -= 27;
+  // clock, from the radio
+  uint32_t e = mesh::epoch();
+  if (e) {
+    time_t t = e; struct tm tm; char buf[8];
+    localtime_r(&t, &tm);
+    snprintf(buf, sizeof(buf), "%02d:%02d", tm.tm_hour, tm.tm_min);
+    x -= g::textR(F_SMALL, x, 7, buf, C_DIM) + 7;
+  }
+  // mesh link: three connected nodes
+  mesh::State ms = mesh::state();
+  bool busy = ms == mesh::CONNECTING || ms == mesh::SYNCING;
+  uint16_t mc = ms == mesh::READY ? C_BRAND : ms == mesh::PAIR_FAILED ? C_BAD : busy ? C_AMBER : C_FAINT;
+  int ma = busy ? 90 + (int)(wave(900) * 165) : 255;
+  if (busy) uiAmbient = true;
+  g::line(x - 11, 13, x - 6, 7, 1.2f, mc, ma);
+  g::line(x - 6, 7, x - 1, 13, 1.2f, mc, ma);
+  g::disc(x - 11, 13.5f, 2.1f, mc, ma); g::disc(x - 6, 7, 2.1f, mc, ma); g::disc(x - 1, 13.5f, 2.1f, mc, ma);
+  x -= 19;
+  int unread = mesh::unreadTotal();
+  if (unread) {
+    char buf[8]; snprintf(buf, sizeof(buf), "%d", unread);
+    int w = max(13, g::textW(F_SMALL, buf) + 8);
+    g::rrect(x - w, 4, w, 13, 6.5f, C_BAD);
+    g::textC(F_SMALL, x - w / 2, 7, buf, C_INK);
+    x -= w + 6;
+  }
+  if (muted) {                      // speaker, struck through
+    g::rrect(x - 11, 8, 4, 5, 1, C_DIM);
+    g::line(x - 7, 10.5f, x - 4, 7, 2, C_DIM); g::line(x - 7, 10.5f, x - 4, 14, 2, C_DIM);
+    g::line(x - 12, 15, x - 1, 6, 1.4f, C_BAD);
+    x -= 18;
+  }
+  int tx = 10;
+  if (live) {                       // breathing dot while scanning
+    g::disc(13, 10.5f, 3, stealthOn ? C_FAINT : C_BRAND, stealthOn ? 255 : 90 + (int)(wave(2400) * 165));
+    if (!stealthOn) uiAmbient = true;
+    tx = 22;
+  }
+  label(F_BOLD, tx, 6, x - tx - 4, title, C_TEXT, C_BG);
+}
+
+// What the buttons do here. Shown when a screen opens, then it gets out of the way.
+struct Hints { const char *a, *b, *aHold, *bHold; };
+static Hints hints = {};
+static float hintP = 0;
+
+static int hintKey(int x, int y, const char* key, const char* what) {
+  int w = g::textW(F_SMALL, key) + 8;
+  g::rrect(x, y + 2, w, 13, 4, C_SEL);
+  g::text(F_SMALL, x + 4, y + 5, key, C_TEXT);
+  return x + w + 4 + g::text(F_SMALL, x + w + 4, y + 5, what, C_DIM) + 9;
+}
+
+static uint32_t holdA = 0, holdB = 0;
+static void drawHints() {
+  // Holding a button fills a bar, so it is clear that a hold does something and when.
+  const char* what = holdB && hints.bHold ? hints.bHold : holdA && hints.aHold ? hints.aHold : nullptr;
+  uint32_t ms = holdB && hints.bHold ? holdB : holdA;
+  bool holding = what && ms > 130;
+  bool want = holding || uiNow - enteredAt < HINT_MS;
+  hintP = glide(hintP, want ? 1 : 0, 16, 0.01f);
+  if (hintP <= 0) return;
+  float y = g::H - 18 * hintP;
+  for (int i = 0; i < 8; i++) g::fill(0, (int)y - 8 + i, g::W, 1, C_BG, (int)((i + 1) * 28 * hintP));
+  g::fill(0, (int)y, g::W, 19, C_BG);
+  if (holding) {
+    float p = ms >= HOLD_MS ? 1 : (float)(ms - 130) / (HOLD_MS - 130);
+    g::rrect(8, y + 1, 224, 15, 7.5f, C_SURF);
+    g::rrect(8, y + 1, fmaxf(15, 224 * p), 15, 7.5f, C_BRAND, 210);
+    g::textC(F_SMALL, 120, (int)y + 5, what, p > 0.55f ? C_INK : C_TEXT);
+    uiMoving = true;
+    return;
+  }
+  int x = 8;
+  if (hints.a) x = hintKey(x, (int)y, "A", hints.a);
+  if (hints.b) x = hintKey(x, (int)y, "B", hints.b);
+  if (hints.aHold) x = hintKey(x, (int)y, "hold A", hints.aHold);
+  if (hints.bHold && x < 180) hintKey(x, (int)y, "hold B", hints.bHold);
+}
+
+static void drawToast() {
+  uint32_t t = uiNow - toastAt;
+  if (!toastText[0] || t > 1500) return;
+  float p = t < 180 ? easeOut(t / 180.0f) : t > 1300 ? 1 - (t - 1300) / 200.0f : 1;
+  int w = g::textW(F_BOLD, toastText) + 28, a = (int)(p * 255);
+  float y = 100 + (1 - p) * 14;
+  g::rrect(120 - w / 2 - 1, y - 1, w + 2, 26, 13, C_BG, a);
+  g::rrect(120 - w / 2, y, w, 24, 12, C_TEXT, a);
+  g::textC(F_BOLD, 120, (int)y + 7, toastText, C_INK, a);
+  if (t < 200 || t > 1280) uiMoving = true; else uiAmbient = true;
+}
+
+// ------------------------------------------------------------------- lists
+struct Row {
+  char left[56], right[28];
+  uint16_t col, rightCol;
+  int dot;                          // coloured marker: an RGB565 colour, or -1
+  int icon;                         // menu icon, or -1
+  int on;                           // switch state 0/1, or -1
+  float rssi;                       // signal meter, or 0
+};
+
+static float listScroll = 0, listHl = 0, rowOn[MAX_DEVS];
+static float pressP = 0;
+static uint32_t selAt = 0;
+static int lastSel = -1;
+
+static void icon(int id, float x, float y, uint16_t c) {   // 14x14, centred on x, y
+  switch (id) {
+    case 0: g::rrect(x - 7, y - 6, 14, 10, 3, c); g::line(x - 3, y + 3, x - 4, y + 6, 2, c); break;
+    case 1: g::ring(x, y, 6, 1.4f, c); g::line(x, y, x + 4, y - 4, 1.4f, c); g::disc(x, y, 1.6f, c); break;
+    case 2: for (int i = 0; i < 4; i++) g::rrect(x - 7 + i * 4, y + 6 - (3 + i * 3), 3, 3 + i * 3, 1, c); break;
+    case 3: g::line(x - 5, y, x - 1.5f, y + 4, 2, c); g::line(x - 1.5f, y + 4, x + 6, y - 4, 2, c); break;
+    case 4: g::ring(x, y, 6, 1.6f, c); g::disc(x, y, 2.4f, c); break;
+    case 5: g::line(x - 6, y - 4, x + 6, y - 4, 1.8f, c); g::line(x - 4, y, x + 4, y, 1.8f, c);
+            g::line(x - 1.5f, y + 4, x + 1.5f, y + 4, 1.8f, c); break;
+    case 6: for (int i = 0; i < 6; i++) { float an = i * 1.0472f; g::line(x, y, x + cosf(an) * 6, y + sinf(an) * 6, 2.4f, c); }
+            g::disc(x, y, 4.4f, c); g::disc(x, y, 1.9f, C_BG); break;
+  }
+}
+
+// Keep the cursor on the same item when the list reorders underneath it.
+template <typename K> static void syncSel(int n, K key) {
+  if (!n) { sel = 0; return; }
+  if (selKey >= 0 && !(sel < n && key(sel) == selKey))
+    for (int i = 0; i < n; i++) if (key(i) == selKey) { sel = i; break; }
+  if (sel >= n) sel = n - 1;
+  selKey = key(sel);
+}
+template <typename K> static void nextSel(int n, K key) {
+  if (!n) return;
+  sel = (sel + 1) % n;
+  selKey = key(sel);
+}
+
+template <typename F> static void drawList(int n, int top, F fillRow) {
+  if (!n) return;
+  if (sel >= n) sel = n - 1;
+  if (snap || sel != lastSel) { lastSel = sel; selAt = uiNow; }
+  const int view = g::H - top, content = n * ROW_H + (n * ROW_H > view ? 14 : 0);
+  float want = sel * ROW_H - (view - ROW_H) / 2.0f;
+  want = max(0.0f, min(want, (float)max(0, content - view)));
+  listScroll = glide(listScroll, want, 15);
+  listHl = glide(listHl, sel * ROW_H, 22);
+
+  ClipTo cl(0, top, g::W, view);
+  float hy = top + listHl - listScroll, in = pressP * 1.5f;
+  g::rrect(4 + in, hy + in, 228 - 2 * in, ROW_H - 1 - 2 * in, 7, C_SEL);
+  g::rrect(4 + in, hy + 5, 3, ROW_H - 11, 1.5f, C_BRAND);
+
+  for (int i = max(0, (int)(listScroll / ROW_H)); i < n; i++) {
+    int y = (int)lroundf(top + i * ROW_H - listScroll);
+    if (y >= g::H) break;
+    Row r = {}; r.col = C_TEXT; r.rightCol = C_DIM; r.dot = r.icon = r.on = -1;
+    fillRow(i, r);
+    // background under this row, for the fade on long text
+    uint16_t bg = g::mix(C_BG, C_SEL, (int)(clamp01(1 - fabsf(listHl - i * ROW_H) / ROW_H) * 255));
+    int x = 14, rx = 225;
+    if (r.icon >= 0) { icon(r.icon, 20, y + 11, i == sel ? C_BRAND : C_DIM); x = 35; }
+    if (r.dot >= 0) { g::disc(17, y + 11, 3.5f, (uint16_t)r.dot); x = 28; }
+    if (r.on >= 0 && i < MAX_DEVS) {
+      rowOn[i] = glide(rowOn[i], r.on, 20, 0.01f);
+      toggle(rx - 26, y + 4, rowOn[i], bg);
+      rx -= 34;
+    } else {
+      if (r.rssi) { bars(rx - 15, y + 5, r.rssi, r.col == C_TEXT ? C_BRAND : r.col); rx -= 23; }
+      if (r.right[0]) rx -= g::textR(F_SMALL, rx, y + 7, r.right, r.rightCol) + 8;
+    }
+    label(F_BODY, x, y + 6, rx - x, r.left, r.col, bg, 255, i == sel ? selAt : 0);
+  }
+  if (content > view) {
+    float h = fmaxf(14, (float)view * view / content);
+    g::rrect(235, top + (view - h) * listScroll / (content - view), 2.5f, h, 1.2f, C_FAINT);
+  }
+}
+
+static void emptyState(const char* title, const char* body) {
+  g::textC(F_BOLD, 120, 52, title, C_DIM);
+  const char* s = body; int y = 72; char ln[64];
+  while (*s) {
+    int n = min(wrapAt(F_SMALL, s, 190), (int)sizeof(ln) - 1);
+    memcpy(ln, s, n); ln[n] = '\0';
+    if (n && ln[n - 1] == ' ') ln[n - 1] = '\0';
+    g::textC(F_SMALL, 120, y, ln, C_FAINT);
+    y += 14; s += n;
+  }
+}
+
+// ---------------------------------------------------------- detection order
+// Most important first, and stable: a device hearing another packet does not
+// make the list jump. The order is kept between frames, so sorting is cheap.
+static uint8_t devOrder[MAX_DEVS];
+static bool devOrderInit = false;
+
+static bool liveDev(const Dev& d) { return d.used && uiNow - d.last < ACTIVE_MS; }
+static bool realThreat(const Dev& d) { return isThreat(d.cat) && d.conf >= CONF_ALERT && !d.ign && !d.known; }
+static int devRank(const Dev& d) {
+  if (!d.used) return -1;
+  if (!liveDev(d)) return 0;
+  if (d.ign) return 1;
+  if (d.persist) return 5;
+  if (realThreat(d)) return 4;
+  return d.cat == CAT_BEACON || d.cat == CAT_MESH ? 2 : 3;
+}
+static int rankDevs() {             // returns how many slots are in use
+  if (!devOrderInit) { for (int i = 0; i < MAX_DEVS; i++) devOrder[i] = i; devOrderInit = true; }
+  int rk[MAX_DEVS], n = 0;
+  for (int i = 0; i < MAX_DEVS; i++) { rk[i] = devRank(devs[i]); n += devs[i].used; }
+  for (int i = 1; i < MAX_DEVS; i++) {
+    uint8_t v = devOrder[i]; int j = i - 1;
+    auto before = [&](uint8_t a, uint8_t b) {
+      if (rk[a] != rk[b]) return rk[a] > rk[b];
+      if (rk[a] < 0) return false;
+      return devs[a].id > devs[b].id;                  // newest first
+    };
+    while (j >= 0 && before(v, devOrder[j])) { devOrder[j + 1] = devOrder[j]; j--; }
+    devOrder[j + 1] = v;
+  }
+  return n;
+}
+static void macText(char* out, size_t n, const uint8_t* m) {
+  snprintf(out, n, "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+static int32_t devKey(int i) { return devs[devOrder[i]].id; }
+
+// -------------------------------------------------------------------- home
+static float homeY[MAX_DEVS], homeA[MAX_DEVS], homeR[MAX_DEVS];
+static uint16_t homeId[MAX_DEVS];
+
+static void drawDetect() {
+  header("MeshWatch", true);
+  hints = {muted ? "sound on" : "mute", "menu", nullptr, "messages"};
+  rankDevs();
+  int live = 0, threats = 0, following = 0;
+  for (auto& d : devs) {
+    if (!liveDev(d)) continue;
+    live++;
+    if (d.persist && !d.ign) following++;
+    if (realThreat(d)) threats++;
+  }
+
+  char big[24], sub[48];
+  uint16_t c = C_BRAND;
+  if (!scanMask) { strcpy(big, "Scanning off"); c = C_DIM; }
+  else if (following) { strcpy(big, "Following you"); c = C_BAD; }
+  else if (threats) { snprintf(big, sizeof(big), "%d threat%s", threats, threats == 1 ? "" : "s"); c = C_BAD; }
+  else strcpy(big, "All clear");
+  if (baselineState == BL_LEARNING)
+    snprintf(sub, sizeof(sub), "Learning this area, %ds left", (int)max(0L, (long)(int32_t)(blLearnUntil - uiNow) / 1000));
+  else if (!scanMask) strcpy(sub, "Turn it on in Menu, Scan filters");
+  else {
+    int on = __builtin_popcount(scanMask);
+    if (on < CAT_COUNT) snprintf(sub, sizeof(sub), "%d in range, %d of %d filters", live, on, (int)CAT_COUNT);
+    else snprintf(sub, sizeof(sub), "%d device%s in range", live, live == 1 ? "" : "s");
+  }
+  // status mark with a slow sonar ping
+  if (scanMask) {
+    float p = (uiNow % 2200) / 2200.0f;
+    g::ring(24, 42, 6 + easeOut(p) * 10, 1.6f, c, (int)((1 - p) * 200));
+    uiAmbient = true;
+  }
+  g::disc(24, 42, 6, c);
+  g::text(F_TITLE, 47, 27, big, c);
+  g::text(F_SMALL, 48, 50, sub, C_DIM);
+
+  // detections glide to their place when the order changes
+  const int top = 63, rh = 18, shown = 4;
+  ClipTo cl(0, top - 1, g::W, g::H - top + 1);
+  bool any = false;
+  for (int k = 0; k < MAX_DEVS; k++) {
+    int i = devOrder[k];
+    Dev& d = devs[i];
+    if (!d.used) { homeId[i] = 0; continue; }
+    bool vis = k < shown;
+    float ty = top + min(k, shown) * rh;
+    if (homeId[i] != d.id || snap) {
+      homeId[i] = d.id; homeR[i] = d.rssi;
+      homeY[i] = snap ? ty : ty + 12;
+      homeA[i] = snap && vis ? 1 : 0;
+    }
+    if (!vis && homeA[i] <= 0) { homeY[i] = ty; continue; }
+    homeY[i] = glide(homeY[i], ty, 14);
+    homeA[i] = glide(homeA[i], vis ? 1 : 0, 14, 0.02f);
+    homeR[i] = glide(homeR[i], d.rssi, 5, 0.5f);
+    any = true;
+    bool lv = liveDev(d);
+    int a = (int)(homeA[i] * (lv && !d.ign ? 255 : 130)), y = (int)lroundf(homeY[i]);
+    uint16_t cc = lv ? catColor(d.cat) : C_FAINT;
+    g::rrect(10, y + 1, 3, 13, 1.5f, cc, a);
+    uint32_t age = (uiNow - d.last) / 1000;
+    char buf[12];
+    if (age < 3) strcpy(buf, "now");
+    else if (age < 100) snprintf(buf, sizeof(buf), "%lus", (unsigned long)age);
+    else snprintf(buf, sizeof(buf), "%lum", (unsigned long)(age / 60));
+    g::textR(F_SMALL, 232, y + 4, buf, C_DIM, a);
+    bars(187, y + 2, homeR[i], cc, a);
+    const char* name = labelFor(d.cat, d.method);
+    int nw = min(g::textW(F_BODY, name), 160);
+    label(F_BODY, 20, y + 3, 160, name, d.persist ? C_BAD : C_TEXT, C_BG, a);
+    if (d.detail[0] && nw < 120) label(F_SMALL, 20 + nw + 7, y + 5, 153 - nw, d.detail, C_DIM, C_BG, a);
+  }
+  if (!any) g::textC(F_SMALL, 120, 90, scanMask ? "Listening. Detections show up here." : "", C_FAINT);
+}
+
+// -------------------------------------------------------------------- menu
+enum { MN_MESSAGES, MN_RADAR, MN_FINDER, MN_SUMMARY, MN_BASELINE, MN_FILTER, MN_SETTINGS, MN_COUNT };
+static int32_t rowKey(int i) { return i; }
+
+static void drawMenu() {
+  header("Menu");
+  hints = {"open", "next", nullptr, "back"};
+  drawList(MN_COUNT, HEAD_H, [](int i, Row& r) {
+    static const char* const NAME[] = {"Messages", "Radar", "Signal finder", "Sweep summary",
+                                       "Baseline watch", "Scan filters", "Settings"};
+    strlcpy(r.left, NAME[i], sizeof(r.left));
+    r.icon = i;
+    int n = 0;
+    switch (i) {
+      case MN_MESSAGES:
+        n = mesh::unreadTotal();
+        if (n) { snprintf(r.right, sizeof(r.right), "%d new", n); r.rightCol = C_BRAND; }
+        else strcpy(r.right, mesh::state() == mesh::READY ? "online" : mesh::hasRadio() ? "offline" : "no radio");
+        break;
+      case MN_RADAR:
+        for (auto& d : devs) n += liveDev(d);
+        snprintf(r.right, sizeof(r.right), "%d in range", n);
+        break;
+      case MN_FINDER:
+        for (auto& d : devs) n += d.used;
+        snprintf(r.right, sizeof(r.right), "%d found", n);
+        break;
+      case MN_SUMMARY:
+        for (auto& d : devs) n += d.used && isThreat(d.cat) && d.conf >= CONF_ALERT;
+        if (n) { snprintf(r.right, sizeof(r.right), "%d threat%s", n, n == 1 ? "" : "s"); r.rightCol = C_BAD; }
+        else { strcpy(r.right, "clean"); r.rightCol = C_BRAND; }
+        break;
+      case MN_BASELINE:
+        strcpy(r.right, baselineState == BL_ACTIVE ? "active" : baselineState == BL_LEARNING ? "learning" : "off");
+        if (baselineState != BL_OFF) r.rightCol = C_BRAND;
+        break;
+      case MN_FILTER:
+        n = __builtin_popcount(scanMask);
+        if (n == CAT_COUNT) strcpy(r.right, "all");
+        else snprintf(r.right, sizeof(r.right), "%d of %d", n, (int)CAT_COUNT);
+        break;
+    }
+  });
+}
+
+// Row 0 is everything, the others are the categories.
+static void toggleScan(int row) {
+  if (row == 0) scanMask = scanMask == SCAN_ALL ? 0 : SCAN_ALL;
+  else scanMask ^= 1 << (row - 1);
+  uiPrefs.putUShort("scan3", scanMask);
+  uiPrefs.putUChar("scancnt", CAT_COUNT);
+  for (int i = 0; i < MAX_DEVS; i++) {                // drop what is no longer scanned for
+    if (!devs[i].used || (scanMask & (1 << devs[i].cat))) continue;
+    devs[i].used = false;
+    if (bannerDev == i) bannerDev = -1;
+  }
+}
+static void drawFilter() {
+  header("Scan filters");
+  hints = {"on/off", "next", nullptr, "back"};
+  drawList(CAT_COUNT + 1, HEAD_H, [](int i, Row& r) {
+    strlcpy(r.left, i ? SCAN_NAME[i - 1] : "Everything", sizeof(r.left));
+    r.on = i ? (scanMask >> (i - 1)) & 1 : scanMask == SCAN_ALL;
+    if (i) r.dot = r.on ? catColor(i - 1) : C_FAINT;
+    if (!r.on) r.col = C_DIM;
+  });
+}
+
+// ---------------------------------------------------------------- messages
+static const char* meshStateText() {
+  switch (mesh::state()) {
+    case mesh::SEARCHING:   return mesh::hasRadio() ? "Looking for your radio" : "No radio yet. Press A to choose one.";
+    case mesh::CONNECTING:  return "Connecting to the radio";
+    case mesh::PAIR_FAILED: return "Pairing failed. Check the PIN in Settings.";
+    case mesh::SYNCING:     return "Syncing with the radio";
+    default:                return "";
+  }
+}
+static int convOrder[MESH_MAX_CONVS];
+static int32_t convKey(int i) { return convOrder[i]; }
+
+static void drawMesh() {
+  header("Messages");
+  int n = mesh::order(convOrder), top = HEAD_H;
+  hints = {n ? "open" : mesh::hasRadio() ? nullptr : "choose radio", n ? "next" : nullptr, nullptr, "back"};
+  syncSel(n, convKey);
+  if (mesh::state() != mesh::READY) {
+    bool bad = mesh::state() == mesh::PAIR_FAILED;
+    int x = 12;
+    if (!bad && mesh::hasRadio()) { spinner(17, top + 9, 5, C_AMBER); x = 30; }
+    label(F_SMALL, x, top + 5, 226 - x, meshStateText(), bad ? C_BAD : C_DIM, C_BG);
+    top += 19;
+  } else if (!n) emptyState("No conversations", "This radio has no channels or contacts yet.");
+  drawList(n, top, [](int i, Row& r) {
+    const mesh::Conv& c = mesh::conv(convOrder[i]);
+    snprintf(r.left, sizeof(r.left), "%s%s", c.channel ? "# " : "", c.name);
+    r.dot = c.unread ? C_BRAND : C_SURF;
+    if (c.unread) { snprintf(r.right, sizeof(r.right), "%u new", c.unread); r.rightCol = C_BRAND; }
+  });
+}
+
+static void drawThread() {
+  const mesh::Conv& c = mesh::conv(curConv);
+  char title[32];
+  snprintf(title, sizeof(title), "%s%s", c.channel ? "# " : "", c.name);
+  bool ready = mesh::state() == mesh::READY;
+  hints = {ready ? "write" : nullptr, "older", nullptr, "back"};
+  mesh::markRead(curConv);
+
+  static float scroll = 0, rise = 0;
+  static uint32_t newest = 0;
+  const int lh = 16, maxW = 172;
+  const mesh::Msg* m0 = mesh::message(curConv, 0);
+  auto linesOf = [&](const char* s) { int l = 0; do { s += wrapAt(F_BODY, s, maxW); l++; } while (*s); return l; };
+  if (snap) { newest = m0 ? m0->at : 0; rise = 0; }
+  else if (m0 && m0->at != newest) { newest = m0->at; rise = linesOf(m0->text) * lh + 14; }   // new bubble slides in
+  rise = glide(rise, 0, 14);
+  scroll = glide(scroll, threadTarget, 14);
+
+  float total = 0;
+  {
+    ClipTo cl(0, HEAD_H, g::W, g::H - HEAD_H);
+    float y = g::H - 6 - 17 * hintP + scroll + rise;      // stay clear of the hints
+    for (int k = 0;; k++) {
+      const mesh::Msg* m = mesh::message(curConv, k);
+      if (!m) break;
+      int lines = linesOf(m->text), h = lines * lh + 8;
+      total += h + 6;
+      y -= h;
+      if (y < g::H && y + h > HEAD_H) {
+        bool mine = m->state != mesh::MS_IN, bad = m->state == mesh::MS_FAILED;
+        int bw = 0;
+        for (const char* s = m->text; *s;) {
+          char ln[64]; int nch = min(wrapAt(F_BODY, s, maxW), 63);
+          memcpy(ln, s, nch); ln[nch] = '\0';
+          if (nch && ln[nch - 1] == ' ') ln[nch - 1] = '\0';
+          bw = max(bw, g::textW(F_BODY, ln));
+          s += nch;
+        }
+        bw += 18;
+        int x = mine ? 232 - bw : 8;
+        g::rrect(x, y, bw, h, 9, bad ? C_BAD : mine ? C_BRAND : C_SEL);
+        paragraph(F_BODY, x + 9, (int)lroundf(y) + 7, maxW, lh, m->text, mine ? C_INK : C_TEXT);
+        if (mine) {
+          const char* st = m->state == mesh::MS_QUEUED ? "..." : m->state == mesh::MS_SENT ? "sent"
+                         : m->state == mesh::MS_DELIVERED ? "arrived" : "failed";
+          g::textR(F_SMALL, x - 6, (int)lroundf(y) + h - 15, st, bad ? C_BAD : C_FAINT);
+        }
+      }
+      y -= 6;
+    }
+    if (!m0) emptyState("No messages yet", ready ? "Press A to write the first one." : "The radio is offline.");
+  }
+  threadTop = threadTarget + (g::H - HEAD_H) >= total;
+  g::fill(0, 0, g::W, HEAD_H, C_BG);
+  header(title);
+}
+
+static void drawCompose() {
+  char title[32];
+  snprintf(title, sizeof(title), "To %s", mesh::conv(curConv).name);
+  header(title);
+  hints = {sel ? "send" : "type", "next", nullptr, "back"};
+  drawList(CANNED_COUNT, HEAD_H, [](int i, Row& r) {
+    strlcpy(r.left, CANNED[i], sizeof(r.left));
+    if (!i) r.col = C_BRAND;
+  });
+}
+
+// ------------------------------------------------------------------ typing
+static uint32_t shakeAt = 0;
+static float charPos = 0;
+
+static void drawType() {
+  const char* set = typingPin ? CHARS_PIN : CHARS_TEXT;
+  int n = strlen(set);
+  header(typePurpose == TYPE_MSG ? "Write" : typePurpose == TYPE_RADIO_PIN ? "Radio PIN"
+       : typePurpose == TYPE_LOCK_PIN ? "New unlock code" : typePurpose == TYPE_DURESS_PIN ? "New duress code"
+       : "Locked");
+  hints = {"pick", "next", typedLen ? "delete" : nullptr, nullptr};
+
+  if (typingPin) {
+    float sx = 0;
+    uint32_t t = uiNow - shakeAt;
+    if (shakeAt && t < 420) { sx = sinf(t * 0.06f) * 7 * (1 - t / 420.0f); uiMoving = true; }
+    static float fillP[6];
+    for (int i = 0; i < 6; i++) {
+      fillP[i] = glide(fillP[i], i < typedLen ? 1 : 0, 24, 0.02f);
+      float x = 43 + i * 26 + sx;
+      g::rrect(x, 28, 22, 26, 6, i == typedLen ? C_SEL : C_SURF);
+      if (typePurpose == TYPE_UNLOCK) g::disc(x + 11, 41, 4 * fillP[i], C_TEXT);
+      else if (i < typedLen) { char o[2] = {typed[i], 0}; g::textC(F_BOLD, (int)x + 11, 36, o, C_TEXT, (int)(fillP[i] * 255)); }
+    }
+  } else {
+    // the last two lines of what is typed, with a blinking cursor
+    const char *s = typed, *p1 = typed, *p2 = nullptr;
+    int lines = 0;
+    while (true) {
+      int k = wrapAt(F_BODY, s, 214);
+      p2 = p1; p1 = s; lines++;
+      if (!s[k]) break;
+      s += k;
+    }
+    char ln[64];
+    int y = 28;
+    if (lines > 1) {
+      int k = min((int)(p1 - p2), 63);
+      memcpy(ln, p2, k); ln[k] = '\0';
+      g::text(F_BODY, 12, y, ln, C_DIM);
+      y += 17;
+    }
+    strlcpy(ln, p1, sizeof(ln));
+    int w = g::text(F_BODY, 12, y, ln, C_TEXT);
+    if (uiNow % 1000 < 550) g::fill(13 + w, y - 2, 2, 14, C_BRAND);
+    uiAmbient = true;
+  }
+
+  // the characters are a wheel turning past a fixed window
+  float d = charIdx - charPos;
+  while (d > n / 2.0f) { d -= n; charPos += n; }
+  while (d < -n / 2.0f) { d += n; charPos -= n; }
+  charPos = glide(charPos, charIdx, 24, 0.01f);
+  g::rrect(96 + pressP, 66 + pressP, 48 - 2 * pressP, 44 - 2 * pressP, 10, C_SEL);
+  int c0 = (int)floorf(charPos);
+  for (int k = c0 - 4; k <= c0 + 5; k++) {
+    float off = k - charPos;
+    char ch = set[((k % n) + n) % n], one[2] = {ch, 0};
+    const char* s = ch == '\x01' ? (typingPin ? "Save" : "Send") : ch == '\x02' ? "Exit" : ch == ' ' ? "Space" : one;
+    if (typePurpose == TYPE_UNLOCK && ch == '\x01') s = "Open";
+    if (typePurpose == TYPE_UNLOCK && ch == '\x02') s = "Clear";
+    float near = clamp01(1 - fabsf(off));
+    float x = 120 + off * 33 + (off > 0 ? 1 : -1) * fminf(fabsf(off), 1) * 9;
+    int a = (int)(255 * clamp01(1.2f - fabsf(off) * 0.27f));
+    if (near > 0.5f) g::textC(s[1] ? F_BOLD : F_TITLE, (int)lroundf(x), s[1] ? 83 : 80, s, C_TEXT, a);
+    else g::textC(s[1] ? F_SMALL : F_BODY, (int)lroundf(x), 83, s, C_DIM, a);
+  }
+}
+
+static void startTyping(uint8_t purpose) {
+  if (screen != SCR_TYPE) openScreen(SCR_TYPE);
+  typePurpose = purpose;
+  typingPin = purpose != TYPE_MSG;
+  typedLen = 0;
+  typed[0] = '\0';
+  charIdx = typingPin ? 0 : 3;                        // '0' or 'a'
+  charPos = charIdx;
+}
+
+static void wipeForDuress() {
+  mesh::forget();
+  baselineState = BL_OFF;
+  blCount = 0;
+}
+
+static void finishTyping(bool accept) {
+  uint32_t v = strtoul(typed, nullptr, 10);
+  bool six = typedLen == 6;
+  if (typePurpose == TYPE_UNLOCK) {
+    if (accept && six && lockOn && (v == lockPin || (duressPin && v == duressPin))) {
+      if (v != lockPin) wipeForDuress();
+      locked = false;
+      goHome();
+      return;
+    }
+    if (accept) { if (!muted) M5.Speaker.tone(300, 200); shakeAt = uiNow; }   // wrong code, ask again
+    startTyping(TYPE_UNLOCK);
+    return;
+  }
+  if (accept && typingPin && !six) { shakeAt = uiNow; toast("Enter 6 digits"); return; }
+  if (accept && typePurpose == TYPE_MSG) {
+    if (!typedLen) { toast("Nothing typed yet"); return; }
+    if (mesh::send(curConv, typed)) backTo(SCR_THREAD);
+    else toast("Radio is offline");                   // keep the text
+    return;
+  }
+  back();
+  if (!accept) return;
+  switch (typePurpose) {
+    case TYPE_RADIO_PIN: mesh::setPin(v); break;
+    case TYPE_LOCK_PIN:
+      lockPin = v; lockOn = true;
+      uiPrefs.putBool("lockon", true);
+      uiPrefs.putUInt("lockpin", v);
+      break;
+    case TYPE_DURESS_PIN:
+      duressPin = v;
+      uiPrefs.putUInt("duress", v);
+      break;
+  }
+  toast("Saved");
+}
+
+// ---------------------------------------------------------------- settings
+enum Setting : uint8_t { ST_RADIO, ST_PIN, ST_FWD, ST_FWDCH, ST_REPORT, ST_ANNOUNCE, ST_SOUND, ST_CLOSE,
+                         ST_CANARY, ST_IGNORED, ST_BRIGHT, ST_SLEEP, ST_STEALTH, ST_LOCK, ST_DURESS };
+struct Group { const char* name; uint8_t n; Setting item[6]; };
+static const Group GROUPS[] = {
+  {"Mesh radio",       6, {ST_RADIO, ST_PIN, ST_FWD, ST_FWDCH, ST_REPORT, ST_ANNOUNCE}},
+  {"Sound and alerts", 4, {ST_SOUND, ST_CLOSE, ST_CANARY, ST_IGNORED}},
+  {"Display",          2, {ST_BRIGHT, ST_SLEEP}},
+  {"Privacy and lock", 3, {ST_STEALTH, ST_LOCK, ST_DURESS}},
+};
+static const int GROUP_COUNT = sizeof(GROUPS) / sizeof(GROUPS[0]);
+
+static void drawSettings() {
+  header("Settings");
+  hints = {"open", "next", nullptr, "back"};
+  drawList(GROUP_COUNT, HEAD_H, [](int i, Row& r) {
+    strlcpy(r.left, GROUPS[i].name, sizeof(r.left));
+    if (i == 0) strlcpy(r.right, mesh::hasRadio() ? mesh::savedName() : "no radio", 18);
+    if (i == 1) strcpy(r.right, muted ? "muted" : "on");
+    if (i == 2) snprintf(r.right, sizeof(r.right), "%d%%", brightness * 100 / 255);
+    if (i == 3) strcpy(r.right, stealthOn ? "stealth" : lockOn ? "locked" : "");
+  });
+  g::textC(F_SMALL, 120, 121, "MeshWatch " FW_VERSION, C_FAINT);
+}
+
+static void drawGroup() {
+  const Group& gr = GROUPS[curGroup];
+  header(gr.name);
+  hints = {"change", "next", gr.item[sel] == ST_RADIO && mesh::hasRadio() ? "forget" : nullptr, "back"};
+  drawList(gr.n, HEAD_H, [&](int i, Row& r) {
+    const char* nm = "";
+    switch (gr.item[i]) {
+      case ST_RADIO:
+        nm = "Radio";
+        if (!mesh::hasRadio()) strcpy(r.right, "choose");
+        else if (mesh::state() == mesh::PAIR_FAILED) { strcpy(r.right, "wrong PIN"); r.rightCol = C_BAD; }
+        else {
+          strlcpy(r.right, mesh::radioName()[0] ? mesh::radioName() : mesh::savedName(), 20);
+          if (mesh::state() == mesh::READY) r.rightCol = C_BRAND;
+        }
+        break;
+      case ST_PIN: nm = "Radio PIN"; snprintf(r.right, sizeof(r.right), "%06lu", (unsigned long)mesh::pin()); break;
+      case ST_FWD: nm = "Forward alerts"; r.on = fwdOn; break;
+      case ST_FWDCH:
+        nm = "Forward to";
+        snprintf(r.right, sizeof(r.right), "channel %u", fwdCh);
+        for (int k = 0; k < MESH_MAX_CONVS; k++) {
+          const mesh::Conv& c = mesh::conv(k);
+          if (c.used && c.channel && c.chIdx == fwdCh) snprintf(r.right, sizeof(r.right), "# %s", c.name);
+        }
+        break;
+      case ST_REPORT: nm = "Report every 5 min"; r.on = reportOn; break;
+      case ST_ANNOUNCE: {
+        nm = "Announce me";
+        mesh::Announce an = mesh::announceState();
+        strcpy(r.right, an == mesh::AN_SENDING ? "sending" : an == mesh::AN_SENT ? "sent"
+                      : an == mesh::AN_FAILED ? "failed" : "send");
+        if (an == mesh::AN_SENT) r.rightCol = C_BRAND;
+        if (an == mesh::AN_FAILED) r.rightCol = C_BAD;
+        break;
+      }
+      case ST_SOUND: nm = "Sound"; r.on = !muted; break;
+      case ST_CLOSE: nm = "Close-range alarm"; r.on = closeAlarm; break;
+      case ST_CANARY:
+        nm = "Canary SSID";
+        if (!canarySsid[0]) strcpy(r.right, "set in app"); else r.on = canaryOn;
+        break;
+      case ST_IGNORED:
+        nm = "Silenced devices";
+        if (ignCount) snprintf(r.right, sizeof(r.right), "clear %u", ignCount); else strcpy(r.right, "none");
+        break;
+      case ST_BRIGHT: nm = "Brightness"; snprintf(r.right, sizeof(r.right), "%d%%", brightness * 100 / 255); break;
+      case ST_SLEEP:
+        nm = "Screen off after";
+        if (screenOffSecs >= 60) snprintf(r.right, sizeof(r.right), "%u min", screenOffSecs / 60);
+        else if (screenOffSecs) snprintf(r.right, sizeof(r.right), "%u s", screenOffSecs);
+        else strcpy(r.right, "never");
+        break;
+      case ST_STEALTH: nm = "Stealth, no beacon"; r.on = stealthOn; break;
+      case ST_LOCK: nm = "Lock at start"; r.on = lockOn; break;
+      case ST_DURESS: nm = "Duress wipe code"; strcpy(r.right, duressPin ? "set" : "off"); break;
+    }
+    strlcpy(r.left, nm, sizeof(r.left));
+  });
+}
+
+static void changeSetting(Setting s) {
+  switch (s) {
+    case ST_RADIO: openScreen(SCR_PICK); break;
+    case ST_PIN: startTyping(TYPE_RADIO_PIN); break;
+    case ST_FWD: fwdOn = !fwdOn; uiPrefs.putBool("fwd", fwdOn); break;
+    case ST_FWDCH: {                                  // next channel that exists on the radio
+      bool moved = false;
+      for (int step = 1; step <= 8 && !moved; step++) {
+        uint8_t cand = (fwdCh + step) % 8;
+        for (int k = 0; k < MESH_MAX_CONVS; k++) {
+          const mesh::Conv& c = mesh::conv(k);
+          if (c.used && c.channel && c.chIdx == cand) { fwdCh = cand; moved = true; break; }
+        }
+      }
+      if (moved) uiPrefs.putUChar("fwdch", fwdCh); else toast("Connect a radio first");
+      break;
+    }
+    case ST_REPORT: reportOn = !reportOn; uiPrefs.putBool("report", reportOn); break;
+    case ST_ANNOUNCE:
+      if (mesh::state() != mesh::READY) toast("Radio is offline"); else mesh::announce();
+      break;
+    case ST_SOUND: muted = !muted; if (!muted) M5.Speaker.tone(1500, 50); break;
+    case ST_CLOSE: closeAlarm = !closeAlarm; uiPrefs.putBool("close", closeAlarm); break;
+    case ST_CANARY:
+      if (!canarySsid[0]) { toast("Set the name in the app"); break; }
+      canaryOn = !canaryOn;
+      uiPrefs.putBool("canon", canaryOn);
+      break;
+    case ST_IGNORED:
+      if (!ignCount) break;
+      ignCount = 0;
+      uiPrefs.remove("ign");
+      for (auto& d : devs) d.ign = false;
+      toast("Cleared");
+      break;
+    case ST_BRIGHT:
+      brightness = brightness >= 250 ? 30 : brightness >= 160 ? 255 : brightness >= 90 ? 160 : 90;
+      uiPrefs.putUChar("bri", brightness);            // the backlight glides there, see loop()
+      break;
+    case ST_SLEEP:
+      screenOffSecs = screenOffSecs == 0 ? 15 : screenOffSecs == 15 ? 60 : screenOffSecs == 60 ? 300 : 0;
+      uiPrefs.putUShort("soff", screenOffSecs);
+      break;
+    case ST_STEALTH:
+      stealthOn = !stealthOn;
+      uiPrefs.putBool("stealth", stealthOn);
+      applyStealth();
+      break;
+    case ST_LOCK:
+      if (lockOn) { lockOn = false; uiPrefs.putBool("lockon", false); }
+      else startTyping(TYPE_LOCK_PIN);
+      break;
+    case ST_DURESS: startTyping(TYPE_DURESS_PIN); break;
+  }
+}
+
+static mesh::Radio pickList[6];
+static int32_t pickKey(int i) { return pickList[i].slot; }
+static void drawPick() {
+  header("Choose radio");
+  int n = mesh::radios(pickList, 6);
+  hints = {n ? "connect" : nullptr, n ? "next" : nullptr, nullptr, "back"};
+  syncSel(n, pickKey);
+  drawList(n, HEAD_H, [](int i, Row& r) {
+    strlcpy(r.left, pickList[i].name, sizeof(r.left));
+    r.rssi = pickList[i].rssi;
+  });
+  if (!n) {
+    spinner(120, 40, 7, C_BRAND);
+    g::textC(F_BOLD, 120, 62, "Looking for radios", C_TEXT);
+    g::textC(F_SMALL, 120, 82, "Turn on Bluetooth on the radio and", C_DIM);
+    g::textC(F_SMALL, 120, 96, "disconnect any phone from it.", C_DIM);
+  }
+}
+
+// ----------------------------------------------------------- signal finder
+static void drawFind() {
+  header("Signal finder");
+  int n = rankDevs();
+  syncSel(n, devKey);
+  bool ign = n && devs[devOrder[sel]].ign;
+  hints = {n ? "track" : nullptr, n ? "next" : nullptr, n ? (ign ? "unmute" : "silence") : nullptr, "back"};
+  drawList(n, HEAD_H, [](int i, Row& r) {
+    const Dev& d = devs[devOrder[i]];
+    bool lv = liveDev(d);
+    if (d.detail[0]) snprintf(r.left, sizeof(r.left), "%s  %s", CAT_NAME[d.cat], d.detail);
+    else snprintf(r.left, sizeof(r.left), "%s  %02x:%02x", labelFor(d.cat, d.method), d.mac[4], d.mac[5]);
+    r.dot = lv && !d.ign ? catColor(d.cat) : C_FAINT;
+    r.col = d.ign || !lv ? C_DIM : C_TEXT;
+    if (d.ign) strcpy(r.right, "silenced");
+    else if (lv) r.rssi = d.rssi;
+    else snprintf(r.right, sizeof(r.right), "%lum ago", (unsigned long)((uiNow - d.last) / 60000));
+  });
+  if (!n) emptyState("Nothing found yet", "Devices appear here as soon as they are heard.");
+}
+
+static bool findValid() { return findIdx >= 0 && devs[findIdx].used && devs[findIdx].id == findId; }
+
+static void openTrack(int idx) {
+  findIdx = idx;
+  findId = devs[idx].id;
+  memcpy(findMac, devs[idx].mac, 6);
+  if (screen != SCR_TRACK) openScreen(SCR_TRACK);
+}
+
+static void drawTrack() {
+  hints = {muted ? "sound on" : "mute", nullptr, nullptr, "back"};
+  if (!findValid()) { header("Tracking"); emptyState("Signal gone", "This device is no longer in the list."); return; }
+  const Dev& d = devs[findIdx];
+  header(labelFor(d.cat, d.method));
+  uint32_t age = uiNow - d.last;
+  bool live = age < 4000;
+  uint16_t col = live ? catColor(d.cat) : C_FAINT;
+  char buf[64];
+  const int N = 60, STEP = 150;                       // history: 60 samples, 150 ms apart
+
+  // Two averages, one quick and one slow: the gap between them is the direction.
+  static uint16_t histId = 0;
+  static float fast, slow, shown, hist[N];
+  static int histN, dir;
+  static uint32_t lastSample;
+  if (histId != d.id) {
+    histId = d.id; fast = slow = shown = d.rssi; histN = 0; dir = 0; lastSample = uiNow;
+  }
+  int due = (uiNow - lastSample) / STEP;
+  if (due > N) { due = 1; lastSample = uiNow - STEP; }
+  for (; due > 0; due--) {
+    lastSample += STEP;
+    if (live) { fast += (d.rssi - fast) * 0.30f; slow += (d.rssi - slow) * 0.06f; }
+    if (histN == N) memmove(hist, hist + 1, sizeof(float) * (N - 1)); else histN++;
+    hist[histN - 1] = live ? fast : -95;
+    float gap = fast - slow;                          // separate on/off levels stop flicker
+    if (dir == 0) dir = gap > 2.2f ? 1 : gap < -2.2f ? -1 : 0;
+    else if (dir * gap < 0.8f) dir = 0;
+  }
+  shown = glide(shown, fast, 10, 0.4f);
+
+  if (d.detail[0]) strlcpy(buf, d.detail, sizeof(buf)); else macText(buf, sizeof(buf), d.mac);
+  label(F_SMALL, 10, 27, 220, buf, C_DIM, C_BG);
+
+  snprintf(buf, sizeof(buf), "%d", (int)lroundf(shown));
+  int w = g::text(F_HUGE, 8, 43, buf, live ? C_TEXT : C_FAINT);
+  g::text(F_SMALL, 14 + w, 68, "dBm", C_DIM);
+
+  // direction
+  static float arrow = 0;
+  arrow = glide(arrow, live ? dir : 0, 10, 0.02f);
+  uint16_t dc = !live ? C_FAINT : dir > 0 ? C_BRAND : dir < 0 ? C_BAD : C_DIM;
+  float ax = 140, ay = 52, bend = arrow * 6;
+  g::line(ax - 8, ay + bend / 2, ax, ay - bend / 2, 3, dc);
+  g::line(ax, ay - bend / 2, ax + 8, ay + bend / 2, 3, dc);
+  if (live) g::text(F_BOLD, 156, 47, dir > 0 ? "Closer" : dir < 0 ? "Farther" : "Steady", dc);
+  else { snprintf(buf, sizeof(buf), "Lost %lus", (unsigned long)(age / 1000)); g::text(F_BOLD, 156, 47, buf, C_DIM); }
+  snprintf(buf, sizeof(buf), "Peak %d, sure %u/4", d.peak, d.conf);
+  g::text(F_SMALL, 132, 68, buf, C_DIM);
+
+  // history, scrolling continuously between samples
+  const int gy = 84, gh = 50;
+  float step = 240.0f / (N - 2), shift = (float)(uiNow - lastSample) / STEP;
+  auto xOf = [&](int i) { return 240 - (histN - 1 - i + shift - 1) * step; };
+  auto yOf = [&](float v) { return gy + gh - 3 - signal01(v) * (gh - 8); };
+  for (int i = 1; i < histN; i++) {
+    float x0 = xOf(i - 1), x1 = xOf(i), y0 = yOf(hist[i - 1]), y1 = yOf(hist[i]);
+    for (int x = max(0, (int)ceilf(x0)); x < x1 && x < 240; x++) {
+      float y = y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+      for (int j = (int)y; j < g::H; j++) g::px(x, j, col, 95 - (j - gy) * 70 / gh);
+    }
+  }
+  for (int i = 1; i < histN; i++) g::line(xOf(i - 1), yOf(hist[i - 1]), xOf(i), yOf(hist[i]), 2, col);
+  uiMoving = true;
+}
+
+// ---------------------------------------------------------------- baseline
+static void drawBaseline() {
+  header("Baseline watch");
+  char num[8];
+  const char *title, *body;
+  float p = 1;
+  uint16_t c = C_BRAND;
+  if (baselineState == BL_LEARNING) {
+    int32_t left = (int32_t)(blLearnUntil - uiNow);
+    p = 1 - clamp01((float)left / BL_LEARN_MS);
+    title = "Learning";
+    body = "Stay here while nearby devices are logged as known.";
+    c = C_AMBER;
+    hints = {"finish", nullptr, nullptr, "back"};
+    uiAmbient = true;
+  } else if (baselineState == BL_ACTIVE) {
+    title = "On watch";
+    body = "Anything that was not here before raises an alert.";
+    hints = {"stop", nullptr, nullptr, "back"};
+  } else {
+    title = "Off";
+    body = "Learn a place you trust, then get an alert for anything new.";
+    p = 0;
+    hints = {"learn, 60 s", nullptr, nullptr, "back"};
+  }
+  g::ring(46, 68, 27, 5, C_SEL);
+  if (p > 0) g::ring(46, 68, 27, 5, c, 255, p);
+  snprintf(num, sizeof(num), "%u", blCount);
+  g::textC(F_TITLE, 46, 55, num, C_TEXT);
+  g::textC(F_SMALL, 46, 76, "known", C_DIM);
+  g::text(F_TITLE, 90, 36, title, baselineState == BL_OFF ? C_TEXT : c);
+  paragraph(F_SMALL, 91, 61, 140, 14, body, C_DIM);
+}
+
+// ------------------------------------------------------------------- radar
+// Distance from the centre is signal strength; the angle is only an identity,
+// derived from the address, not a bearing.
+#define RADAR_R 52
+static uint8_t* radarAngle = nullptr;                 // angle of every pixel, 0..255
+static void radarInit() {                             // slow, so done once at start
+  const int R = RADAR_R, D = 2 * R + 1;
+  radarAngle = (uint8_t*)malloc(D * D);
+  if (radarAngle) for (int j = 0; j < D; j++) for (int i = 0; i < D; i++)
+    radarAngle[j * D + i] = (uint8_t)(int)(atan2f(j - R, i - R) * 40.7437f + 256);
+}
+
+static void drawRadar() {
+  header("Radar");
+  hints = {nullptr, nullptr, nullptr, "back"};
+  const int R = RADAR_R, D = 2 * R + 1, cx = 64, cy = 78;
+  const uint8_t* ang = radarAngle;
+  uint8_t sweep = (uint8_t)((uiNow % 3200) * 256 / 3200);
+  const uint16_t ground = RGB565(11, 20, 20);
+  if (ang) {
+    static uint16_t shade[256];                       // display colour by angle behind the sweep
+    static bool shaded = false;
+    if (!shaded) {
+      for (int b = 0; b < 256; b++) shade[b] = g::swap(b < 80 ? g::mix(ground, C_BRAND, (80 - b) * 3 / 2) : ground);
+      shaded = true;
+    }
+    for (int j = 0; j < D; j++) {
+      int dy = j - R, ex = (int)sqrtf(R * R - dy * dy);
+      uint16_t* p = g::fb + (cy - R + j) * g::W + cx - R;
+      const uint8_t* an = ang + j * D;
+      for (int i = R - ex; i <= R + ex; i++) p[i] = shade[(uint8_t)(sweep - an[i])];
+    }
+  } else g::disc(cx + 0.5f, cy + 0.5f, R + 1, ground);
+  for (int k = 1; k <= 3; k++) g::ring(cx + 0.5f, cy + 0.5f, R * k / 3.0f, 1, C_BRAND, k == 3 ? 130 : 60);
+  g::disc(cx + 0.5f, cy + 0.5f, 2.5f, C_TEXT);
+
+  static float rad[MAX_DEVS];
+  static uint16_t radId[MAX_DEVS];
+  int live = 0, best = -1;
+  for (int i = 0; i < MAX_DEVS; i++) {
+    const Dev& d = devs[i];
+    if (!liveDev(d) || !(scanMask & (1 << d.cat))) continue;
+    live++;
+    if (!d.ign && (best < 0 || d.rssi > devs[best].rssi)) best = i;
+    float want = 6 + (R - 9) * (1 - signal01(d.rssi));
+    if (radId[i] != d.id) { radId[i] = d.id; rad[i] = want; }
+    rad[i] = glide(rad[i], want, 4);
+    uint8_t an = macHash(d.mac) & 255;
+    float t = an * 0.0245437f, x = cx + 0.5f + cosf(t) * rad[i], y = cy + 0.5f + sinf(t) * rad[i];
+    float glow = 1 - (uint8_t)(sweep - an) / 255.0f;  // lights up as the sweep passes
+    uint16_t c = d.ign ? C_FAINT : catColor(d.cat);
+    bool th = realThreat(d);
+    if (th) g::ring(x, y, 5 + (1 - glow) * 5, 1.2f, c, (int)(glow * 220));
+    g::disc(x, y, th ? 3.6f : 2.6f, c, 120 + (int)(glow * 135));
+  }
+  uiMoving = true;
+
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%d", live);
+  int w = g::text(F_TITLE, 134, 32, buf, C_TEXT);
+  g::text(F_SMALL, 140 + w, 39, "in range", C_DIM);
+  if (best >= 0) {
+    const Dev& d = devs[best];
+    g::text(F_SMALL, 134, 62, "Closest", C_DIM);
+    paragraph(F_BOLD, 134, 77, 98, 16, labelFor(d.cat, d.method), catColor(d.cat));
+    int y = g::textW(F_BOLD, labelFor(d.cat, d.method)) > 98 ? 109 : 95;
+    bars(134, y, d.rssi, catColor(d.cat));
+    snprintf(buf, sizeof(buf), "%d dBm", d.rssi);
+    g::text(F_SMALL, 154, y + 2, buf, C_DIM);
+  } else g::text(F_SMALL, 134, 62, "Quiet out there", C_DIM);
+}
+
+// ----------------------------------------------------------------- summary
+static void clearDevs() {
+  memset(devs, 0, sizeof(devs));
+  bannerDev = -1;
+  sessionStart = millis();
+}
+
+static void drawSummary() {
+  header("Sweep summary");
+  hints = {nullptr, nullptr, "new sweep", "back"};
+  int total = 0, threats = 0, following = 0, worst = -1, perCat[CAT_COUNT] = {};
+  for (int i = 0; i < MAX_DEVS; i++) {
+    const Dev& d = devs[i];
+    if (!d.used) continue;
+    total++;
+    if (d.persist) following++;
+    if (isThreat(d.cat) && d.conf >= CONF_ALERT) {
+      threats++;
+      perCat[d.cat]++;
+      if (worst < 0 || d.peak > devs[worst].peak) worst = i;
+    }
+  }
+  int convoy = convoyUnits();
+  bool tail = following || convoy >= CONVOY_MIN;
+  char buf[64];
+  if (threats) snprintf(buf, sizeof(buf), "%d threat%s", threats, threats == 1 ? "" : "s");
+  else strcpy(buf, tail ? "Being followed" : "Area clean");
+  g::text(F_TITLE, 12, 26, buf, threats || tail ? C_BAD : C_BRAND);
+  uint32_t secs = (uiNow - sessionStart) / 1000;
+  if (secs < 60) snprintf(buf, sizeof(buf), "%lu s scanned, %d device%s", (unsigned long)secs, total, total == 1 ? "" : "s");
+  else snprintf(buf, sizeof(buf), "%lu min scanned, %d device%s", (unsigned long)(secs / 60), total, total == 1 ? "" : "s");
+  g::text(F_SMALL, 12, 48, buf, C_DIM);
+
+  int y = 63;
+  if (worst >= 0) {
+    int x = 12;                                       // one pill per category
+    for (int c = 0; c < CAT_COUNT; c++) {
+      if (!perCat[c]) continue;
+      snprintf(buf, sizeof(buf), "%d %s", perCat[c], CAT_NAME[c]);
+      int w = g::textW(F_SMALL, buf) + 14;
+      if (x + w > 232) break;
+      g::rrect(x, y, w, 16, 8, catColor(c));
+      g::text(F_SMALL, x + 7, y + 4, buf, C_INK);
+      x += w + 5;
+    }
+    y += 22;
+    snprintf(buf, sizeof(buf), "Strongest: %s, %d dBm", labelFor(devs[worst].cat, devs[worst].method), devs[worst].peak);
+    label(F_SMALL, 12, y, 220, buf, C_TEXT, C_BG);
+    y += 15;
+  }
+  if (convoy >= CONVOY_MIN) snprintf(buf, sizeof(buf), "Convoy: %d units around you", convoy);
+  else if (following) snprintf(buf, sizeof(buf), "%d device%s following you", following, following == 1 ? " is" : "s are");
+  else strcpy(buf, "Nothing is tailing you.");
+  g::text(F_SMALL, 12, y, buf, tail ? C_BAD : C_DIM);
+}
+
+// ------------------------------------------------------------------ alerts
+// A full-screen sheet that drops in over whatever is showing. Its text is kept
+// here, so it can still slide away after the alert itself is over.
+static struct { uint16_t bg, ink; char kicker[24], title[40], line[48], detail[MESH_TEXT_MAX + 1]; const char *a; } sheet;
+static float sheetP = 0;
+static uint32_t sheetFrom = 0;
+
+static bool bannerActive() {
+  return screen != SCR_TYPE && (int32_t)(bannerUntil - uiNow) > 0 &&
+         (bannerConvoy > 0 || bannerConv >= 0 || (bannerDev >= 0 && devs[bannerDev].used));
+}
+
+static void fillSheet() {
+  sheet.kicker[0] = sheet.detail[0] = sheet.line[0] = '\0';
+  sheet.ink = C_INK;
+  if (bannerConvoy > 0) {
+    sheet.bg = C_BAD;
+    strcpy(sheet.kicker, "Possible team tail");
+    strcpy(sheet.title, "Convoy");
+    snprintf(sheet.line, sizeof(sheet.line), "%d units around you", bannerConvoy);
+    sheet.a = "radar";
+  } else if (bannerConv >= 0) {
+    const mesh::Conv& c = mesh::conv(bannerConv);
+    const mesh::Msg* m = mesh::message(bannerConv, 0);
+    sheet.bg = bannerTeam ? C_BAD : C_BRAND;
+    strcpy(sheet.kicker, bannerTeam ? "Team alert" : "New message");
+    snprintf(sheet.title, sizeof(sheet.title), "%s%s", c.channel ? "# " : "", c.name);
+    if (m) strlcpy(sheet.detail, m->text, sizeof(sheet.detail));
+    sheet.a = "open";
+  } else {
+    const Dev& d = devs[bannerDev];
+    const char* name = labelFor(d.cat, d.method);
+    sheet.bg = catColor(d.cat);
+    strcpy(sheet.kicker, d.persist ? "Following you" : d.isNew ? "New in this area" : "Detected");
+    strlcpy(sheet.title, name, sizeof(sheet.title));
+    snprintf(sheet.line, sizeof(sheet.line), "%d dBm, certainty %u of 4", d.rssi, d.conf);
+    if (d.persist && d.hadFirstPos && d.movedM >= FOLLOW_MOVE_M)
+      snprintf(sheet.detail, sizeof(sheet.detail), "Stayed with you for %d m, %u min", (int)d.movedM, d.minutes);
+    else if (d.persist) snprintf(sheet.detail, sizeof(sheet.detail), "Near you in %u separate minutes", d.minutes);
+    else if (d.detail[0]) strlcpy(sheet.detail, d.detail, sizeof(sheet.detail));
+    else macText(sheet.detail, sizeof(sheet.detail), d.mac);
+    sheet.a = "track";
+  }
+}
+
+static void drawSheet() {
+  bool on = bannerActive();
+  if (on) { if (sheetP <= 0) sheetFrom = uiNow; fillSheet(); }
+  sheetP = glide(sheetP, on ? 1 : 0, on ? 15 : 18, 0.004f);
+  if (sheetP <= 0) return;
+  uiAmbient = true;
+  float y = -(1 - sheetP) * (g::H + 4);
+  int o = (int)lroundf(y);
+  uint16_t ink = sheet.ink;
+  g::rrect(0, y - 20, g::W, g::H + 20, sheetP < 1 ? 14 : 0, sheet.bg);
+  // expanding ring behind the mark
+  float p = ((uiNow - sheetFrom) % 1300) / 1300.0f;
+  g::ring(24, y + 26, 7 + easeOut(p) * 12, 2, ink, (int)((1 - p) * 170));
+  g::disc(24, y + 26, 7, ink);
+  g::text(F_BOLD, 48, o + 21, sheet.kicker, ink);
+  bool fits = g::textW(F_TITLE, sheet.title) <= 220;
+  label(fits ? F_TITLE : F_BOLD, 12, o + (fits ? 50 : 54), 220, sheet.title, ink, sheet.bg);
+  int ty = o + 77;
+  if (sheet.line[0]) { g::text(F_BODY, 12, ty, sheet.line, ink); ty += 17; }
+  if (sheet.line[0]) label(F_SMALL, 12, ty, 220, sheet.detail, ink, sheet.bg);
+  else paragraph(F_BODY, 12, ty, 216, 16, sheet.detail, ink, 2);
+  // buttons, and how long it stays
+  int x = 12 + g::text(F_SMALL, 12, o + 117, "A", ink) + 4;
+  x += g::text(F_SMALL, x, o + 117, sheet.a, ink, 190) + 14;
+  x += g::text(F_SMALL, x, o + 117, "B", ink) + 4;
+  g::text(F_SMALL, x, o + 117, "dismiss", ink, 190);
+  if (on && bannerUntil > sheetFrom)
+    g::rrect(0, y + 132, 240.0f * (bannerUntil - uiNow) / (bannerUntil - sheetFrom), 3, 1, ink, 150);
+}
+
+// ------------------------------------------------------------------- frame
+static void applyTransition() {
+  if (!transDir) return;
+  float t = (uiNow - transAt) / (float)TRANS_MS;
+  if (t >= 1) { transDir = 0; return; }
+  uiMoving = true;
+  t = easeOut(t);
+  // One screen slides over the other; the lower one trails at a third of the speed.
+  int dx = (int)(g::W * (transDir > 0 ? 1 - t : t)), under = (g::W - dx) * 3 / 10;
+  for (int y = HEAD_H; y < g::H; y++) {
+    uint16_t *n = g::fb + y * g::W, *p = prevFb + y * g::W;
+    if (transDir > 0) { memmove(n + dx, n, (g::W - dx) * 2); memcpy(n, p + under, dx * 2); }
+    else { memmove(n, n + under, dx * 2); memcpy(n + dx, p, (g::W - dx) * 2); }
+  }
+  for (int i = 0; i < 10; i++) g::fill(dx - 10 + i, HEAD_H, 1, g::H - HEAD_H, C_INK, i * 16);   // soft edge
+}
+
+static void drawFrame(uint32_t now) {
+  uiDt = uiNow ? fminf((now - uiNow) / 1000.0f, 0.1f) : 0;
+  uiNow = now;
+  uiMoving = uiAmbient = false;
+  { bool keep = snap; snap = false; pressP = glide(pressP, holdA ? 1 : 0, 40, 0.05f); snap = keep; }
+  g::noclip();
+  g::fill(0, 0, g::W, g::H, C_BG);
+  switch (screen) {
+    case SCR_DETECT:   drawDetect(); break;
+    case SCR_MENU:     drawMenu(); break;
+    case SCR_MESH:     drawMesh(); break;
+    case SCR_THREAD:   drawThread(); break;
+    case SCR_COMPOSE:  drawCompose(); break;
+    case SCR_TYPE:     drawType(); break;
+    case SCR_SETTINGS: drawSettings(); break;
+    case SCR_GROUP:    drawGroup(); break;
+    case SCR_PICK:     drawPick(); break;
+    case SCR_FILTER:   drawFilter(); break;
+    case SCR_FIND:     drawFind(); break;
+    case SCR_TRACK:    drawTrack(); break;
+    case SCR_BASELINE: drawBaseline(); break;
+    case SCR_RADAR:    drawRadar(); break;
+    case SCR_SUMMARY:  drawSummary(); break;
+  }
+  g::noclip();
+  snap = false;
+  applyTransition();
+  drawHints();
+  drawToast();
+  drawSheet();
+}
+
+// Boot splash. p runs 0..1.
+static void drawSplash(float p) {
+  g::noclip();
+  g::fill(0, 0, g::W, g::H, C_BG);
+  float in = easeOut(p * 2.2f), tx = easeOut(p * 2.2f - 0.35f);
+  for (int k = 0; k < 3; k++) {
+    float q = p * 1.5f - k * 0.22f;
+    if (q > 0 && q < 1) g::ring(48, 62, 20 + easeOut(q) * 95, 1.6f, C_BRAND, (int)((1 - q) * 130));
+  }
+  float s = 17 * in;
+  g::rrect(48 - s, 62 - s, 2 * s, 2 * s, 9 * in, C_BRAND);
+  if (in > 0.6f) {                                    // an M drawn as a mesh of nodes
+    static const float P[5][2] = {{-9, 8}, {-9, -7}, {0, 3}, {9, -7}, {9, 8}};
+    int a = (int)((in - 0.6f) * 637);
+    for (int i = 0; i < 4; i++) g::line(48 + P[i][0], 62 + P[i][1], 48 + P[i + 1][0], 62 + P[i + 1][1], 2.6f, C_INK, a);
+    for (auto& q : P) g::disc(48 + q[0], 62 + q[1], 3, C_INK, a);
+  }
+  int a = (int)(clamp01(tx) * 255), x = 78 + (int)((1 - tx) * 16);
+  int w = g::text(F_TITLE, x, 49, "Mesh", C_TEXT, a);
+  g::text(F_TITLE, x + w, 49, "Watch", C_BRAND, a);
+  g::text(F_SMALL, x + 1, 72, "Version " FW_VERSION, C_DIM, a);
+}
+
+// ------------------------------------------------------------------- input
+static void handleInput(const Input& in) {
+  static uint32_t lastRepeat = 0;
+  holdA = in.aMs; holdB = in.bMs;
+  if (in.a || in.b || in.aHold || in.bHold) {
+    lastInput = millis();
+    if (bannerActive()) {                             // the press belongs to the alert
+      int dev = bannerConvoy > 0 || bannerConv >= 0 ? -1 : bannerDev, cv = bannerConvoy > 0 ? -1 : bannerConv;
+      bool convoy = bannerConvoy > 0;
+      bannerUntil = uiNow; bannerConvoy = 0;
+      if (!in.a) return;
+      if (convoy) { if (screen != SCR_RADAR) openScreen(SCR_RADAR); }
+      else if (cv >= 0) { curConv = cv; if (screen != SCR_THREAD) openScreen(SCR_THREAD); }
+      else if (dev >= 0) openTrack(dev);
+      return;
+    }
+  }
+  bool a = in.a, b = in.b;
+  if (in.bHold && screen != SCR_TYPE && screen != SCR_DETECT) { back(); return; }
+
+  switch (screen) {
+    case SCR_DETECT:
+      if (a) { muted = !muted; if (!muted) M5.Speaker.tone(1500, 50); toast(muted ? "Sound off" : "Sound on"); }
+      if (b) openScreen(SCR_MENU);
+      if (in.bHold) openScreen(SCR_MESH);
+      break;
+
+    case SCR_MENU:
+      if (b) nextSel(MN_COUNT, rowKey);
+      if (a) {
+        static const Screen TO[MN_COUNT] = {SCR_MESH, SCR_RADAR, SCR_FIND, SCR_SUMMARY, SCR_BASELINE, SCR_FILTER, SCR_SETTINGS};
+        openScreen(TO[sel]);
+      }
+      break;
+
+    case SCR_FILTER:
+      if (b) nextSel(CAT_COUNT + 1, rowKey);
+      if (a) toggleScan(sel);
+      break;
+
+    case SCR_MESH: {
+      int n = mesh::order(convOrder);
+      syncSel(n, convKey);
+      if (b) nextSel(n, convKey);
+      if (a && n) { int c = convOrder[sel]; openScreen(SCR_THREAD); curConv = c; }
+      else if (a && !mesh::hasRadio()) openScreen(SCR_PICK);
+      break;
+    }
+
+    case SCR_THREAD:
+      if (b) threadTarget = threadTop ? 0 : threadTarget + 70;
+      if (a) { if (mesh::state() == mesh::READY) openScreen(SCR_COMPOSE); else toast("Radio is offline"); }
+      break;
+
+    case SCR_COMPOSE:
+      if (b) nextSel(CANNED_COUNT, rowKey);
+      if (a) {
+        if (sel == 0) startTyping(TYPE_MSG);
+        else if (mesh::send(curConv, CANNED[sel])) back();
+        else toast("Radio is offline");
+      }
+      break;
+
+    case SCR_TYPE: {
+      const char* set = typingPin ? CHARS_PIN : CHARS_TEXT;
+      int n = strlen(set);
+      if (b) charIdx = (charIdx + 1) % n;
+      if (in.bMs > HOLD_MS && millis() - lastRepeat > 75) { lastRepeat = millis(); charIdx = (charIdx + 1) % n; }
+      if (in.aHold && typedLen) typed[--typedLen] = '\0';
+      if (a) {
+        char ch = set[charIdx];
+        if (ch == '\x01') finishTyping(true);
+        else if (ch == '\x02') finishTyping(false);
+        else if (typedLen < (typingPin ? 6 : MESH_TEXT_MAX)) {
+          typed[typedLen++] = ch; typed[typedLen] = '\0';
+          if (typingPin && typedLen == 6) charIdx = 10;   // code complete: go to Save
+        }
+      }
+      break;
+    }
+
+    case SCR_SETTINGS:
+      if (b) nextSel(GROUP_COUNT, rowKey);
+      if (a) { curGroup = sel; openScreen(SCR_GROUP); }
+      break;
+
+    case SCR_GROUP: {
+      const Group& gr = GROUPS[curGroup];
+      if (b) nextSel(gr.n, rowKey);
+      if (a) changeSetting(gr.item[sel]);
+      if (in.aHold && gr.item[sel] == ST_RADIO && mesh::hasRadio()) { mesh::forget(); toast("Radio forgotten"); }
+      break;
+    }
+
+    case SCR_PICK: {
+      int n = mesh::radios(pickList, 6);
+      syncSel(n, pickKey);
+      if (b) nextSel(n, pickKey);
+      if (a && n) { mesh::choose(pickList[sel].slot); back(); toast("Connecting"); }
+      break;
+    }
+
+    case SCR_FIND: {
+      int n = rankDevs();
+      syncSel(n, devKey);
+      if (b) nextSel(n, devKey);
+      if (in.aHold && n) {                            // silence or unsilence this device
+        Dev& d = devs[devOrder[sel]];
+        ignToggle(macHash(d.mac));
+        d.ign = ignored(macHash(d.mac));
+        toast(d.ign ? "Silenced" : "Alerts back on");
+      } else if (a && n) openTrack(devOrder[sel]);
+      break;
+    }
+
+    case SCR_TRACK:
+      if (a) { muted = !muted; toast(muted ? "Sound off" : "Sound on"); }
+      break;
+
+    case SCR_SUMMARY:
+      if (in.aHold) { clearDevs(); toast("New sweep started"); }
+      break;
+
+    case SCR_BASELINE:
+      if (a) {
+        if (baselineState == BL_OFF) { blCount = 0; baselineState = BL_LEARNING; blLearnUntil = millis() + BL_LEARN_MS; }
+        else if (baselineState == BL_LEARNING) baselineState = BL_ACTIVE;
+        else { baselineState = BL_OFF; blCount = 0; }
+      }
+      break;
+
+    case SCR_RADAR: break;
+  }
+}

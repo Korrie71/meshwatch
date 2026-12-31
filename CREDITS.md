@@ -8,6 +8,9 @@ MeshWatch builds on these open-source projects:
   drone Remote ID and Meshtastic signatures.
 - [meshcore.js](https://github.com/meshcore-dev/meshcore.js) (MIT) — companion
   protocol reference and the web app's radio client (vendored in `app/vendor/`).
+- [Inter](https://github.com/rsms/inter) by The Inter Project Authors (SIL Open
+  Font License 1.1) — the interface typeface, rasterised into
+  `firmware/src/font_data.h`; licence in `firmware/tools/Inter-OFL.txt`.
 - Camera vendor OUIs from the public IEEE OUI registry.
 
 Detection signatures are used for passive, defensive detection only.
