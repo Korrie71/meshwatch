@@ -38,7 +38,7 @@ pio run -t upload
 ### Flash the prebuilt binary manually
 
 ```sh
-esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v3.0.0-8MB.bin
+esptool.py --chip esp32s3 write_flash 0x0 dist/meshwatch-m5sticks3-v3.0.1-8MB.bin
 ```
 
 
@@ -182,8 +182,8 @@ Other features:
 - **Signal finder** (MENU): pick a detected device and walk around; the screen
   shows its signal strength with a peak marker and the speaker ticks faster as
   you get closer. WiFi devices are followed on their own channel.
-- **Clock** in the header, taken from the radio (time zone set in `setup()`).
-- **Screen off after** (Settings, Display): never, 15 s, 1 min or 5 min. Scanning continues;
+- **Clock** in the header, taken from the radio (set the time zone in Settings, Display, clock).
+- **Screen off after** (Settings, Display, clock): never, 15 s, 1 min or 5 min. Scanning continues;
   any button, alert or incoming message wakes it. The first press only wakes.
 - **Announce me** (Settings, Mesh radio): sends a flood advert from the radio.
 

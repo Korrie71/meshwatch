@@ -91,6 +91,7 @@ static void shot(const char* name) {
 }
 
 int main(int argc, char** argv) {
+  setZone(0);
   g::fb = frame; prevFb = prev;
   if (argc > 1) rec = fopen(argv[1], "wb");
   batLevel = 72;

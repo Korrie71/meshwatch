@@ -938,7 +938,7 @@ static void handleHit(const Hit& h) {
 // "fake" injects a test beacon, "clear" empties the detection list, "canary
 // <ssid>" arms the canary bait name (bare "canary" clears it), "lockoff" clears
 // the device lock, "shot" dumps the screen as RGB565 hex, "perf" prints frame
-// statistics since the last "perf".
+// statistics since the last "perf", "zone N" picks a time zone from ZONES.
 static bool simA, simB, simAHold, simBHold;
 static struct { uint32_t frames, drawUs, drawMax, gapMax, since; } perf;
 
@@ -1014,6 +1014,7 @@ static void serialCommands() {
       pushHit(CAT_CANARY, M_CANARY_AP, 4, m, -57, 6, canarySsid[0] ? canarySsid : "my-canary");
     }
     else if (!strcmp(cmd, "fakefollow")) wantFakeFollow = true;
+    else if (!strncmp(cmd, "zone ", 5)) { setZone(atoi(cmd + 5)); uiPrefs.putUChar("zone", zone); Serial.printf("{\"t\":\"dbg\",\"msg\":\"zone %s\"}\n", ZONES[zone].name); }
     else if (!strncmp(cmd, "pin ", 4)) mesh::setPin(strtoul(cmd + 4, nullptr, 10));
     else if (!strcmp(cmd, "perf")) {
       uint32_t ms = millis() - perf.since;
@@ -1243,8 +1244,7 @@ void setup() {
   lockPin = uiPrefs.getUInt("lockpin", 0);
   duressPin = uiPrefs.getUInt("duress", 0);
   uiPrefs.remove("evlog");   // drop any evidence log saved by older firmware
-  setenv("TZ", "UTC0", 1);   // set your own POSIX time zone here
-  tzset();
+  setZone(uiPrefs.getUChar("zone", 0));
   M5.Display.setRotation(1);
   M5.Display.setBrightness(brightness);
   M5.BtnA.setHoldThresh(HOLD_MS);

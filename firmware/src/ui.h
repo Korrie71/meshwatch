@@ -836,12 +836,12 @@ static void finishTyping(bool accept) {
 
 // ---------------------------------------------------------------- settings
 enum Setting : uint8_t { ST_RADIO, ST_PIN, ST_FWD, ST_FWDCH, ST_REPORT, ST_ANNOUNCE, ST_SOUND, ST_CLOSE,
-                         ST_CANARY, ST_IGNORED, ST_BRIGHT, ST_SLEEP, ST_STEALTH, ST_LOCK, ST_DURESS };
+                         ST_CANARY, ST_IGNORED, ST_BRIGHT, ST_SLEEP, ST_ZONE, ST_STEALTH, ST_LOCK, ST_DURESS };
 struct Group { const char* name; uint8_t n; Setting item[6]; };
 static const Group GROUPS[] = {
   {"Mesh radio",       6, {ST_RADIO, ST_PIN, ST_FWD, ST_FWDCH, ST_REPORT, ST_ANNOUNCE}},
   {"Sound and alerts", 4, {ST_SOUND, ST_CLOSE, ST_CANARY, ST_IGNORED}},
-  {"Display",          2, {ST_BRIGHT, ST_SLEEP}},
+  {"Display, clock",    3, {ST_BRIGHT, ST_SLEEP, ST_ZONE}},
   {"Privacy and lock", 3, {ST_STEALTH, ST_LOCK, ST_DURESS}},
 };
 static const int GROUP_COUNT = sizeof(GROUPS) / sizeof(GROUPS[0]);
@@ -912,6 +912,7 @@ static void drawGroup() {
         else if (screenOffSecs) snprintf(r.right, sizeof(r.right), "%u s", screenOffSecs);
         else strcpy(r.right, "never");
         break;
+      case ST_ZONE: nm = "Time zone"; strcpy(r.right, ZONES[zone].name); break;
       case ST_STEALTH: nm = "Stealth, no beacon"; r.on = stealthOn; break;
       case ST_LOCK: nm = "Lock at start"; r.on = lockOn; break;
       case ST_DURESS: nm = "Duress wipe code"; strcpy(r.right, duressPin ? "set" : "off"); break;
@@ -963,6 +964,7 @@ static void changeSetting(Setting s) {
       screenOffSecs = screenOffSecs == 0 ? 15 : screenOffSecs == 15 ? 60 : screenOffSecs == 60 ? 300 : 0;
       uiPrefs.putUShort("soff", screenOffSecs);
       break;
+    case ST_ZONE: setZone((zone + 1) % ZONE_COUNT); uiPrefs.putUChar("zone", zone); break;
     case ST_STEALTH:
       stealthOn = !stealthOn;
       uiPrefs.putBool("stealth", stealthOn);

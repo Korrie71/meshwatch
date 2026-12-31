@@ -2,12 +2,13 @@
 // them. Included once by main.cpp, and by the PC simulator in firmware/sim.
 #pragma once
 #include <Arduino.h>
+#include <time.h>
 #include <M5Unified.h>
 #include <Preferences.h>
 #include "signatures.h"
 #include "mesh.h"
 
-#define FW_VERSION "3.0.0"
+#define FW_VERSION "3.0.1"
 
 // ------------------------------------------------------------------- config
 #define CHANNEL_DWELL_MS   250
@@ -104,6 +105,23 @@ static uint32_t lastInput = 0;
 static uint32_t sessionStart = 0;   // sweep window start: boot, or last clear
 
 static Preferences uiPrefs;
+
+// The radio's clock is UTC; this is how it is shown. Daylight saving included.
+struct Zone { const char *name, *tz; };
+static const Zone ZONES[] = {
+  {"UTC", "UTC0"}, {"London", "GMT0BST,M3.5.0/1,M10.5.0"}, {"Central Europe", "CET-1CEST,M3.5.0,M10.5.0/3"},
+  {"Eastern Europe", "EET-2EEST,M3.5.0/3,M10.5.0/4"}, {"India", "IST-5:30"}, {"China", "CST-8"},
+  {"Japan", "JST-9"}, {"Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3"}, {"US Pacific", "PST8PDT,M3.2.0,M11.1.0"},
+  {"US Mountain", "MST7MDT,M3.2.0,M11.1.0"}, {"US Central", "CST6CDT,M3.2.0,M11.1.0"},
+  {"US Eastern", "EST5EDT,M3.2.0,M11.1.0"},
+};
+static const uint8_t ZONE_COUNT = sizeof(ZONES) / sizeof(ZONES[0]);
+static uint8_t zone = 0;
+static void setZone(uint8_t z) {
+  zone = z < ZONE_COUNT ? z : 0;
+  setenv("TZ", ZONES[zone].tz, 1);
+  tzset();
+}
 static bool fwdOn = false;
 static uint8_t fwdCh = 0;
 static bool reportOn = false;   // periodic in-range summary to the mesh
