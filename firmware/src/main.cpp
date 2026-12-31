@@ -838,6 +838,7 @@ static int allocDev() {
 
 static void wake() {
   lastInput = millis();
+  if (asleep && getCpuFrequencyMhz() < 240) setCpuFrequencyMhz(240);
   asleep = false;                     // the backlight glides up in loop()
 }
 
@@ -1391,6 +1392,7 @@ void loop() {
   if (!asleep && screenOffSecs && !tracking && now >= bannerUntil &&
       (int32_t)(now - lastInput) > (int32_t)(screenOffSecs * 1000UL)) {
     asleep = true;
+    setCpuFrequencyMhz(160);          // scanner stays sharp; render is gated off anyway
   }
 
   if (baselineState == BL_LEARNING && (int32_t)(now - blLearnUntil) >= 0) baselineState = BL_ACTIVE;
@@ -1555,10 +1557,11 @@ void loop() {
     batCharging = M5.Power.isCharging();
   }
 
-  // The backlight always glides: waking, sleeping and changing brightness.
+  // The backlight always glides: waking, dimming, sleeping, changing brightness.
   static float light = -1;
   static uint32_t lastLight = 0;
-  float goal = asleep ? 0 : brightness;
+  bool dim = !asleep && (int32_t)(now - lastInput) > 20000;   // half-lit while unattended
+  float goal = asleep ? 0 : dim ? fmaxf(brightness * 0.35f, 8.0f) : brightness;
   if (light < 0) light = goal;
   if (light != goal && now - lastLight >= 10) {
     light += (goal - light) * (1 - expf(-(float)min((uint32_t)50, now - lastLight) / 70.0f));
@@ -1588,5 +1591,5 @@ void loop() {
     perf.frames++; perf.drawUs += us;
     if (us > perf.drawMax) perf.drawMax = us;
   }
-  delay(1);
+  delay(asleep ? 20 : idle ? 4 : 1);
 }

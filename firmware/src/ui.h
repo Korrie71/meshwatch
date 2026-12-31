@@ -49,7 +49,7 @@ static const int CANNED_COUNT = sizeof(CANNED) / sizeof(CANNED[0]);
 // ------------------------------------------------------------------- state
 enum Screen : uint8_t { SCR_DETECT, SCR_MENU, SCR_MESH, SCR_THREAD, SCR_COMPOSE, SCR_TYPE, SCR_SETTINGS,
                         SCR_GROUP, SCR_PICK, SCR_FILTER, SCR_FIND, SCR_TRACK, SCR_BASELINE, SCR_RADAR,
-                        SCR_SUMMARY, SCR_AUDIT, SCR_AUDIT1, SCR_AIRSPACE };
+                        SCR_SUMMARY, SCR_AUDIT, SCR_AUDIT1, SCR_AIRSPACE, SCR_GAMES, SCR_DASH, SCR_SNAKE };
 
 struct Input {
   bool a, b, aHold, bHold;          // events: click, or held long enough
@@ -390,6 +390,7 @@ static void icon(int id, float x, float y, uint16_t c, uint16_t bg) {   // 14x14
             g::line(x - 5, y + 2, x, y + 7, 1.8f, c); g::line(x + 5, y + 2, x, y + 7, 1.8f, c);
             g::line(x - 2.5f, y, x - 0.5f, y + 2.5f, 1.8f, c); g::line(x - 0.5f, y + 2.5f, x + 3, y - 2, 1.8f, c); break;
     case 8: g::line(x - 5, y + 5, x - 5, y + 1, 2.4f, c); g::line(x, y + 5, x, y - 6, 2.4f, c); g::line(x + 5, y + 5, x + 5, y - 2, 2.4f, c); break;
+    case 9: g::ring(x, y - 2, 4.3f, 1.8f, c); g::line(x, y + 2, x, y + 6, 2.4f, c); g::line(x - 4, y + 6, x + 4, y + 6, 2.4f, c); break;
   }
 }
 
@@ -598,7 +599,7 @@ static void drawDetect() {
 }
 
 // -------------------------------------------------------------------- menu
-enum { MN_MESSAGES, MN_RADAR, MN_FINDER, MN_SUMMARY, MN_BASELINE, MN_AUDIT, MN_AIRSPACE, MN_FILTER, MN_SETTINGS, MN_COUNT };
+enum { MN_MESSAGES, MN_RADAR, MN_FINDER, MN_SUMMARY, MN_BASELINE, MN_AUDIT, MN_AIRSPACE, MN_GAMES, MN_FILTER, MN_SETTINGS, MN_COUNT };
 static int32_t rowKey(int i) { return i; }
 
 static void menuInfo(int i, char* out, size_t cap, uint16_t* c) {
@@ -644,6 +645,7 @@ static void menuInfo(int i, char* out, size_t cap, uint16_t* c) {
       else strlcpy(out, "2.4 GHz channel use", cap);
       break;
     }
+    case MN_GAMES: strlcpy(out, "two quick games", cap); break;
     case MN_SETTINGS: strlcpy(out, "radio, sound, display, lock", cap); break;
   }
 }
@@ -651,7 +653,7 @@ static void menuInfo(int i, char* out, size_t cap, uint16_t* c) {
 // One long string of beads, running round. The chosen one hangs lowest.
 static void drawMenu() {
   static const char* const NAME[] = {"Messages", "Radar", "Signal finder", "Sweep summary",
-                                     "Baseline watch", "Network audit", "Airspace", "Scan filters", "Settings"};
+                                     "Baseline watch", "Network audit", "Airspace", "Games", "Scan filters", "Settings"};
   header("Menu");
   hints = {"open", "next", nullptr, "back"};
   static float pos = 0;
@@ -1602,6 +1604,8 @@ static void applyTransition() {
   for (int y = HEAD_H; y < g::H; y += 6) g::line(edgeAt(y), y, edgeAt(y + 6), y + 6, 2, C_BRAND);
 }
 
+#include "games.h"
+
 static void drawFrame(uint32_t now) {
   uiDt = uiNow ? fminf((now - uiNow) / 1000.0f, 0.1f) : 0;
   uiNow = now;
@@ -1628,6 +1632,9 @@ static void drawFrame(uint32_t now) {
     case SCR_AUDIT:    drawAudit(); break;
     case SCR_AUDIT1:   drawAudit1(); break;
     case SCR_AIRSPACE: drawAirspace(); break;
+    case SCR_GAMES:    drawGames(); break;
+    case SCR_DASH:     drawDash(); break;
+    case SCR_SNAKE:    drawSnake(); break;
   }
   g::noclip();
   snap = false;
@@ -1691,7 +1698,7 @@ static void handleInput(const Input& in) {
     case SCR_MENU:
       if (b) nextSel(MN_COUNT, rowKey);
       if (a) {
-        static const Screen TO[MN_COUNT] = {SCR_MESH, SCR_RADAR, SCR_FIND, SCR_SUMMARY, SCR_BASELINE, SCR_AUDIT, SCR_AIRSPACE, SCR_FILTER, SCR_SETTINGS};
+        static const Screen TO[MN_COUNT] = {SCR_MESH, SCR_RADAR, SCR_FIND, SCR_SUMMARY, SCR_BASELINE, SCR_AUDIT, SCR_AIRSPACE, SCR_GAMES, SCR_FILTER, SCR_SETTINGS};
         openScreen(TO[sel]);
       }
       break;
@@ -1794,6 +1801,21 @@ static void handleInput(const Input& in) {
 
     case SCR_RADAR: break;
     case SCR_AIRSPACE: break;
+
+    case SCR_GAMES:
+      if (b) gamePick ^= 1;
+      if (a) { if (gamePick == 0) { dashReset(); openScreen(SCR_DASH); } else { snakeReset(); openScreen(SCR_SNAKE); } }
+      break;
+
+    case SCR_DASH:
+      if (a) { if (dashDead) dashReset(); else dashReq = true; }
+      break;
+
+    case SCR_SNAKE:
+      if (snDead) { if (a) snakeReset(); }
+      else if (a) snTurn = -1;
+      else if (b) snTurn = 1;
+      break;
 
     case SCR_AUDIT: {
       int n = rankAps();
